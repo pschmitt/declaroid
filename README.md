@@ -1,5 +1,7 @@
 # declaroid
 
+[![circus](https://build.brkn.lol/badge/declaroid.svg)](https://build.brkn.lol/badge/declaroid)
+
 Declarative Android app provisioning. Define the apps you want on a device in
 a YAML file, then `declaroid apply` fetches and installs them, `declaroid
 uninstall` removes them, and already-installed apps are skipped automatically.
