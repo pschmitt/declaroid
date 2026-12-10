@@ -164,6 +164,9 @@ ${C_BOLD}Commands:${C_RESET}
   ${C_CYAN}uninstall${C_RESET}   Uninstall configured apps (no download)
   ${C_CYAN}diff${C_RESET}        Show which configured apps are installed vs missing, no changes made
               (--full also lists device apps that aren't in the config)
+  ${C_CYAN}lock${C_RESET}        Pin the config's github/url/fdroid/izzyondroid apps to a URL
+              and sha256 in CONFIG.lock.json, for Nix (lib.mkBundle) to
+              fetch; gplay and local apps are not locked (-o FILE elsewhere)
   ${C_CYAN}modules${C_RESET}     Show configured root modules (APatch APModules/Magisk modules)
               vs what's actually on the device, read-only, no changes made
               (--full also lists device modules that aren't in the config;
@@ -195,6 +198,9 @@ ${C_BOLD}Options:${C_RESET}
                           of writing the file). A no-op on commands that are already
                           read-only (devices/diff/modules/search).
   ${C_YELLOW}-f, --force-download${C_RESET}    (apply, download) Re-download even if a cached copy exists
+  ${C_YELLOW}-b, --bundle DIR${C_RESET}        (apply) Install apps found as DIR/<pkg>.apk from there
+                          instead of their store (a Nix-built bundle;
+                          default: \$DECLAROID_BUNDLE)
                           (gplay only for download -- fdroid/izzyondroid cache on
                           fdroidcl's own terms, outside declaroid's control)
       ${C_YELLOW}--enforce${C_RESET}           (apply only) Also uninstall device apps that aren't in the config
@@ -1722,10 +1728,14 @@ install_local() {
   install_apk_files "" "${apks[@]}"
 }
 
-fetch_github_release() {
+# Resolves the one release asset of $CURRENT_REPO matching $CURRENT_ASSET
+# (latest release, else the most recent one including prereleases) and
+# prints "NAME<TAB>URL<TAB>DIGEST<TAB>TAG". DIGEST is GitHub's own
+# "sha256:<hex>" for the asset, empty for assets uploaded before GitHub
+# started recording digests. Shared by fetch_github_release and `lock`.
+github_release_asset() {
   local repo="$CURRENT_REPO"
   local asset_pattern="$CURRENT_ASSET"
-  local cache_dir="$1"
   local -a curl_args=(--fail --silent --show-error --location)
 
   if [[ -n "${GITHUB_TOKEN:-}" ]]
@@ -1754,7 +1764,7 @@ fetch_github_release() {
 
   local -a matches
   mapfile -t matches < <(jq -r --arg pat "$asset_pattern" \
-    '.assets[] | select(.name | test($pat)) | [.name, .browser_download_url] | @tsv' \
+    '.tag_name as $tag | .assets[] | select(.name | test($pat)) | [.name, .browser_download_url, (.digest // ""), ($tag // "")] | @tsv' \
     <<< "$release_json")
 
   if [[ ${#matches[@]} -eq 0 ]]
@@ -1774,8 +1784,15 @@ fetch_github_release() {
     return 1
   fi
 
-  local asset_name asset_url
-  IFS=$'\t' read -r asset_name asset_url <<< "${matches[0]}"
+  printf '%s\n' "${matches[0]}"
+}
+
+fetch_github_release() {
+  local cache_dir="$1"
+  local -a curl_args=(--fail --silent --show-error --location)
+  local asset asset_name asset_url
+  asset="$(github_release_asset)" || return 1
+  IFS=$'\t' read -r asset_name asset_url _ <<< "$asset"
 
   log_step "Downloading $asset_name"
 
@@ -2528,6 +2545,193 @@ sync_app_disabled_state() {
 # subset of PLAN_PENDING -- every other app still runs the full pass below
 # it, just with the actual install attempt skipped, so state.disabled:
 # convergence keeps happening for apps the user didn't select too.
+# The lock file that belongs to CONFIG: the same path with .lock.json
+# instead of the YAML extension (android/mp4.yaml -> android/mp4.lock.json).
+lock_file_for() {
+  local config="$1"
+  printf '%s.lock.json\n' "${config%.y*ml}"
+}
+
+# Downloads $url to a temporary file and prints its sha256, for sources
+# that publish no hash of their own.
+sha256_of_url() {
+  local url="$1"
+  local tmp
+  mkdir -p "$CACHE_ROOT"
+  tmp="$(mktemp "$CACHE_ROOT/lock.XXXXXX")" || return 1
+  if ! curl --fail --silent --show-error --location --output "$tmp" "$url"
+  then
+    rm -f "$tmp"
+    log_error "Failed to download $url"
+    return 1
+  fi
+  sha256sum "$tmp" | cut -d' ' -f1
+  rm -f "$tmp"
+}
+
+# Prints the lock entry (one JSON object: store, url, sha256, version) of
+# the CURRENT_* app. Returns 3 for stores that are not locked: gplay needs
+# an authenticated download (it stays on declaroid's own cache), local
+# already names a file. F-Droid/IzzyOnDroid entries come from fdroidcl's
+# own download: its file name is the repo's apkName, so the URL is the
+# repo's plus that name.
+lock_entry() {
+  local url="" sha256="" version="" asset digest path repo_url
+
+  case "$CURRENT_STORE" in
+    github)
+      if [[ -z "$CURRENT_REPO" ]]
+      then
+        log_error "$CURRENT_PKG uses store: github but has no 'repo' set"
+        return 1
+      fi
+      asset="$(github_release_asset)" || return 1
+      IFS=$'\t' read -r _ url digest version <<< "$asset"
+      if [[ "$digest" == sha256:* ]]
+      then
+        sha256="${digest#sha256:}"
+      else
+        sha256="$(sha256_of_url "$url")" || return 1
+      fi
+      ;;
+    url)
+      if [[ -z "$CURRENT_URL" ]]
+      then
+        log_error "$CURRENT_PKG uses store: url but has no 'url' set"
+        return 1
+      fi
+      url="$CURRENT_URL"
+      sha256="${CURRENT_SHA256,,}"
+      [[ -n "$sha256" ]] || sha256="$(sha256_of_url "$url")" || return 1
+      ;;
+    fdroid|izzyondroid)
+      local izzy=""
+      repo_url='https://f-droid.org/repo'
+      if [[ "$CURRENT_STORE" == izzyondroid ]]
+      then
+        izzy=1
+        repo_url="$IZZYONDROID_REPO_URL"
+      fi
+      # Refresh the repo index once per run, so the lock pins the current
+      # version (and a fresh host has an index at all).
+      if [[ -z "${LOCK_INDEX_UPDATED[$CURRENT_STORE]:-}" ]]
+      then
+        log_step "Updating the $CURRENT_STORE index"
+        if [[ -n "$izzy" ]]
+        then
+          ensure_izzyondroid_repo && izzyondroid_fdroidcl update >&2
+        else
+          fdroidcl update >&2
+        fi || return 1
+        LOCK_INDEX_UPDATED[$CURRENT_STORE]=1
+      fi
+      path="$(fetch_fdroid_apk "$CURRENT_PKG" "$izzy")" || return 1
+      url="$repo_url/$(basename -- "$path")"
+      sha256="$(sha256sum "$path" | cut -d' ' -f1)"
+      ;;
+    *)
+      return 3
+      ;;
+  esac
+
+  if [[ ! "$sha256" =~ ^[0-9a-f]{64}$ ]]
+  then
+    log_error "$CURRENT_PKG: no usable sha256 for $url"
+    return 1
+  fi
+
+  jq -cn --arg store "$CURRENT_STORE" --arg url "$url" --arg sha256 "$sha256" --arg version "$version" \
+    '{store: $store, url: $url, sha256: $sha256} + (if $version == "" then {} else {version: $version} end)'
+}
+
+# `lock`: pins every app of the config that Nix can fetch (github, url,
+# fdroid, izzyondroid) to a URL and sha256 in the config's lock file (see
+# lock_file_for). Apps with `state.installed: false` are left out; `if:`
+# conditions are not evaluated (no device needed), so the lock covers
+# every device the config could match. A failed lookup keeps the app's
+# previous entry and makes the command fail.
+cmd_lock() {
+  local -a orig_args=("$@")
+  local config="$DEFAULT_CONFIG"
+  local output=""
+
+  while [[ -n "${1:-}" ]]
+  do
+    case "$1" in
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -c|--config)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        config="$2"
+        shift 2
+        ;;
+      -o|--output)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        output="$2"
+        shift 2
+        ;;
+      *)
+        log_error "Unknown option: $1"
+        usage >&2
+        return 2
+        ;;
+    esac
+  done
+
+  check_deps yq jq curl
+
+  local source_config="$config"
+  if ! resolve_or_dispatch_config cmd_lock "$config" "${orig_args[@]}"
+  then
+    return 2
+  fi
+  if [[ -n "$RESOLVE_CONFIG_META_HANDLED" ]]
+  then
+    return "$RESOLVE_CONFIG_META_RC"
+  fi
+  config="$RESOLVED_CONFIG_RESULT"
+  [[ -n "$output" ]] || output="$(lock_file_for "$source_config")"
+
+  local previous='{}'
+  [[ -f "$output" ]] && previous="$(jq -c '.apps // {}' "$output")"
+
+  local -a rows
+  mapfile -t rows < <(app_rows "$config")
+  local apps='{}' row entry rc failures=0 locked=0
+  local -A LOCK_INDEX_UPDATED=()
+  local CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED
+  for row in "${rows[@]}"
+  do
+    IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED <<< "$row"
+    [[ -z "$CURRENT_PKG" || "$CURRENT_STATE_INSTALLED" == false ]] && continue
+
+    rc=0
+    entry="$(lock_entry)" || rc=$?
+    if [[ $rc -eq 3 ]]
+    then
+      continue
+    elif [[ $rc -ne 0 ]]
+    then
+      log_error "Cannot lock $CURRENT_NAME ($CURRENT_PKG), keeping its previous entry"
+      failures=$((failures + 1))
+      entry="$(jq -c --arg p "$CURRENT_PKG" '.[$p] // empty' <<< "$previous")"
+      [[ -n "$entry" ]] || continue
+    else
+      locked=$((locked + 1))
+    fi
+    apps="$(jq -c --arg p "$CURRENT_PKG" --argjson e "$entry" '. + {($p): $e}' <<< "$apps")"
+  done
+
+  local tmp
+  tmp="$(mktemp "${output}.XXXXXX")" || return 1
+  jq -S --argjson apps "$apps" -n '{version: 1, apps: $apps}' > "$tmp" && mv "$tmp" "$output"
+  log_ok "Locked $locked app(s) in $output"
+
+  [[ $failures -eq 0 ]]
+}
+
 install_app() {
   local rc=0
 
@@ -2545,9 +2749,24 @@ install_app() {
   else
     log_step "Installing $CURRENT_NAME ($CURRENT_PKG) [$CURRENT_STORE]"
 
+    local bundled=""
+    [[ -n "${BUNDLE_DIR:-}" && -f "$BUNDLE_DIR/$CURRENT_PKG.apk" ]] && bundled="$BUNDLE_DIR/$CURRENT_PKG.apk"
+
     if [[ -n "$DRY_RUN" ]]
     then
-      printf '  would install %s via %s\n' "$CURRENT_PKG" "$CURRENT_STORE"
+      local via="$CURRENT_STORE"
+      [[ -n "$bundled" ]] && via="the bundle"
+      printf '  would install %s via %s\n' "$CURRENT_PKG" "$via"
+    elif [[ -n "$bundled" ]]
+    then
+      # From a Nix-built bundle (see `lock` and lib.mkBundle): a pinned,
+      # hash-checked store path, no download.
+      if install_apk_files "" "$bundled"
+      then
+        log_ok "$CURRENT_NAME ($CURRENT_PKG) installed from the bundle"
+      else
+        rc=1
+      fi
     else
       case "$CURRENT_STORE" in
         gplay)
@@ -3406,6 +3625,7 @@ cmd_apply() {
   local do_reboot=""
   local assume_yes=""
   local cli_root_framework=""
+  local BUNDLE_DIR="${DECLAROID_BUNDLE:-}"
 
   while [[ -n "${1:-}" ]]
   do
@@ -3431,6 +3651,11 @@ cmd_apply() {
       -f|--force-download)
         FORCE_DOWNLOAD=1
         shift
+        ;;
+      -b|--bundle)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        BUNDLE_DIR="$2"
+        shift 2
         ;;
       --enforce)
         enforce=1
@@ -6947,6 +7172,9 @@ main() {
       ;;
     diff)
       cmd_diff "$@"
+      ;;
+    lock)
+      cmd_lock "$@"
       ;;
     modules)
       cmd_modules "$@"

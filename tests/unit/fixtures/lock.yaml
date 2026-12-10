@@ -1,0 +1,26 @@
+apps:
+  - name: Play app
+    pkg: com.example.play
+  - name: GitHub app
+    pkg: com.example.gh
+    store: github
+    repo: o/gh
+  - name: Old GitHub app
+    pkg: com.example.olddigest
+    store: github
+    repo: o/old
+  - name: URL app
+    pkg: com.example.url
+    store: url
+    url: https://example.org/app.apk
+    sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  - name: Broken app
+    pkg: com.example.broken
+    store: github
+    repo: o/broken
+  - name: Unwanted
+    pkg: com.example.unwanted
+    store: github
+    repo: o/unwanted
+    state:
+      installed: false

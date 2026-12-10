@@ -1,0 +1,92 @@
+#!/usr/bin/env bats
+
+load helpers/load_declaroid
+
+setup() {
+  load_declaroid
+
+  # Stand-ins for the network (defined after load_declaroid, see
+  # module_state.bats).
+  # shellcheck disable=SC2329
+  github_release_asset() {
+    case "$CURRENT_REPO" in
+      o/gh)
+        printf 'gh.apk\thttps://github.com/o/gh/releases/download/v1/gh.apk\tsha256:%s\tv1\n' "$(printf 'b%.0s' {1..64})"
+        ;;
+      o/old)
+        printf 'old.apk\thttps://github.com/o/old/releases/download/v2/old.apk\t\tv2\n'
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  }
+  # shellcheck disable=SC2329
+  sha256_of_url() {
+    printf '%s\n' "$(printf 'c%.0s' {1..64})"
+  }
+
+  CONFIG="$BATS_TEST_TMPDIR/devices/phone.yaml"
+  mkdir -p "$(dirname "$CONFIG")"
+  cp "$(fixture lock.yaml)" "$CONFIG"
+}
+
+@test "lock_file_for: the config's path with .lock.json" {
+  run lock_file_for android/mp4.yaml
+  [ "$output" = "android/mp4.lock.json" ]
+  run lock_file_for dir/x.yml
+  [ "$output" = "dir/x.lock.json" ]
+}
+
+@test "lock: pins github/url apps, skips gplay and unwanted apps" {
+  run cmd_lock -c "$CONFIG"
+  # com.example.broken cannot be resolved
+  [ "$status" -eq 1 ]
+  lock="$BATS_TEST_TMPDIR/devices/phone.lock.json"
+  [ "$(jq -r '.version' "$lock")" = 1 ]
+  [ "$(jq -r '.apps | keys | join(" ")' "$lock")" = "com.example.gh com.example.olddigest com.example.url" ]
+  [ "$(jq -r '.apps["com.example.gh"].sha256' "$lock")" = "$(printf 'b%.0s' {1..64})" ]
+  [ "$(jq -r '.apps["com.example.gh"].version' "$lock")" = v1 ]
+  # no digest from GitHub: hashed from the download
+  [ "$(jq -r '.apps["com.example.olddigest"].sha256' "$lock")" = "$(printf 'c%.0s' {1..64})" ]
+  # the config's own sha256, lowercased
+  [ "$(jq -r '.apps["com.example.url"].sha256' "$lock")" = "$(printf 'a%.0s' {1..64})" ]
+  [ "$(jq -r '.apps["com.example.url"].url' "$lock")" = "https://example.org/app.apk" ]
+}
+
+@test "lock: a failed lookup keeps the app's previous entry" {
+  lock="$BATS_TEST_TMPDIR/devices/phone.lock.json"
+  printf '{"version":1,"apps":{"com.example.broken":{"store":"github","url":"https://x/y.apk","sha256":"%s"}}}\n' "$(printf 'd%.0s' {1..64})" > "$lock"
+  run cmd_lock -c "$CONFIG"
+  [ "$status" -eq 1 ]
+  [ "$(jq -r '.apps["com.example.broken"].url' "$lock")" = "https://x/y.apk" ]
+}
+
+@test "install_app: installs from the bundle without touching the store" {
+  # shellcheck disable=SC2329
+  is_installed() { return 1; }
+  # shellcheck disable=SC2329
+  install_apk_files() { printf '%s\n' "$*" > "$BATS_TEST_TMPDIR/installed"; }
+  # shellcheck disable=SC2329
+  install_github() { touch "$BATS_TEST_TMPDIR/fetched"; }
+  # shellcheck disable=SC2329
+  sync_app_disabled_state() { return 0; }
+  # shellcheck disable=SC2034 # read by install_app
+  local -A INSTALL_ONLY_PKGS=()
+  # shellcheck disable=SC2034 # read by install_app
+  BUNDLE_DIR="$BATS_TEST_TMPDIR/bundle"
+  mkdir -p "$BUNDLE_DIR"
+  : > "$BUNDLE_DIR/com.example.gh.apk"
+  # shellcheck disable=SC2034
+  CURRENT_NAME="GitHub app" CURRENT_PKG=com.example.gh CURRENT_STORE=github CURRENT_STATE_INSTALLED=true DRY_RUN="" VERBOSE="" DEVICE_SERIAL=fake
+
+  install_app > /dev/null 2>&1
+  [ "$(cat "$BATS_TEST_TMPDIR/installed")" = " $BUNDLE_DIR/com.example.gh.apk" ]
+  [ ! -e "$BATS_TEST_TMPDIR/fetched" ]
+
+  # Not in the bundle: the store as before.
+  rm "$BUNDLE_DIR/com.example.gh.apk" "$BATS_TEST_TMPDIR/installed"
+  install_app > /dev/null 2>&1
+  [ -e "$BATS_TEST_TMPDIR/fetched" ]
+  [ ! -e "$BATS_TEST_TMPDIR/installed" ]
+}

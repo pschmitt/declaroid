@@ -1,5 +1,10 @@
 #!/usr/bin/env bats
 
+# The fake Vector CLI below parses its command line with sed on purpose
+# (readable patterns), and the tests read MODULES_CHANGED_COUNT in the
+# same test shell that changed it.
+# shellcheck disable=SC2001,SC2013,SC2030,SC2031
+
 load helpers/load_declaroid
 
 setup() {

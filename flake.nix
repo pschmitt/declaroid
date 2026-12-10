@@ -46,6 +46,10 @@
 
       homeManagerModules.default = import ./nix/home-manager-module.nix { inherit self; };
 
+      # lib.mkBundle pkgs { lockFile = ./android/mp4.lock.json; } -- the
+      # APKs of a declaroid lock file as one directory (see nix/bundle.nix).
+      lib.mkBundle = pkgs: pkgs.callPackage ./nix/bundle.nix { };
+
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
 
       # `nix flake check` builds these: shellcheck + `bash -n` against the

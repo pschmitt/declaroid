@@ -58,6 +58,7 @@ _declaroid_commands() {
     'apply:Download (if needed) and install configured apps'
     'uninstall:Uninstall configured apps (no download)'
     'diff:Show installed vs missing apps, no changes made'
+    'lock:Pin github/url/fdroid apps to URL and sha256 for Nix'
     'modules:Show configured vs installed root modules (APatch/Magisk), no changes made'
     'search:Search Google Play and/or F-Droid'
     'add:Search, then append the picked app to the config'
@@ -88,6 +89,7 @@ _declaroid() {
         apply)
           _declaroid_common_args \
             '(-f --force-download)'{-f,--force-download}'[Re-download even if a cached copy exists]' \
+            '(-b --bundle)'{-b,--bundle}'[Install apps from a Nix-built APK bundle]:bundle:_files -/' \
             '--enforce[Also uninstall device apps that are not in the config]' \
             '--reboot[Reboot the target device(s) at the end if any module(s) were installed]' \
             '(-y --yes --noconfirm --no-confirm)'{-y,--yes,--noconfirm,--no-confirm}'[Skip the apply/--enforce confirmation prompts]' \
@@ -102,6 +104,11 @@ _declaroid() {
           _declaroid_common_args \
             '--sort-by[Sort output]:key:(name pkg)' \
             '--full[Also list device apps that are not in the config]'
+          ;;
+        lock)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Config file]:config:_files -g "*.y(a|)ml"' \
+            '(-o --output)'{-o,--output}'[Lock file to write]:lock file:_files'
           ;;
         modules)
           _declaroid_common_args \

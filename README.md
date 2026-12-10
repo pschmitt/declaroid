@@ -181,6 +181,7 @@ $ declaroid COMMAND [OPTIONS]
 | `-d, --device QUERY` | all | Target device (see [device matching](#device-matching)) |
 | `-k, --dry-run, --dryrun` | all | Print what would happen instead of doing it (apply/uninstall/clear-cache: what would be installed/removed; `add`: the YAML entry instead of writing it; `download`: what would be downloaded; `generate-config` with `-o`: print instead of writing the file). No-op on commands that are already read-only (`devices`/`diff`/`modules`/`search`) |
 | `-f, --force-download` | apply, download | Re-download even if a cached copy exists (gplay only for `download` -- fdroid/izzyondroid cache on fdroidcl's own terms) |
+| `-b, --bundle DIR` | apply | Install apps that have a `DIR/<pkg>.apk` from there instead of their store, e.g. a bundle built by `lib.mkBundle` (default: `$DECLAROID_BUNDLE`) |
 | `--enforce` | apply | Also uninstall device apps that aren't in the config (prompts once per device); same as config `enforce: true` |
 | `-g, --grant, --grant-permissions` | apply | Pass `-g` to `adb install`/`install-multiple`, granting every runtime permission at install time instead of prompting later (gplay/github/url/local only, no-op for fdroid/izzyondroid); same as config `grant_permissions: true` |
 | `--reboot` | apply | Reboot the target device(s) at the end if any module(s) were installed (no-op otherwise) |
@@ -917,6 +918,45 @@ downloads. local apps aren't cached either -- there's nothing to download.
 
 `generate-config`'s resolved app names are cached the same way (as
 `<package-id>/.label`), regardless of store.
+
+### `lock` and Nix bundles: fetching APKs once, with Nix
+
+`declaroid lock -c android/mp4.yaml` pins every app of a config that Nix
+can fetch to a URL and sha256, in `android/mp4.lock.json` (`-o FILE` to
+write elsewhere):
+
+- `github`: the asset of the release `apply` would pick, hashed with the
+  digest GitHub publishes for it (downloaded and hashed for older assets);
+  the release tag is recorded as `version`.
+- `url`: the config's `url` and `sha256` (downloaded and hashed if it has
+  none).
+- `fdroid`/`izzyondroid`: the APK fdroidcl picks, after refreshing the
+  repo index once per run.
+- `gplay` and `local` apps are not locked: Play needs an authenticated
+  download, so those stay on declaroid's own cache.
+
+`if:` conditions are not evaluated, so one lock covers every device a
+config can match; apps with `state.installed: false` are left out. A
+lookup that fails keeps the app's previous entry and makes `lock` fail.
+Re-run `lock` to move to newer releases. A release asset that is replaced
+in place (a rolling `latest` or nightly tag) fails the Nix fetch with a
+hash mismatch until the next `lock`.
+
+The flake's `lib.mkBundle` turns a lock file into one directory of APKs,
+`<pkg>.apk` each, every one a fixed-output `fetchurl`:
+
+```nix
+declaroid.lib.mkBundle pkgs {
+  lockFile = ./android/mp4.lock.json;
+  name = "mp4-apks";
+}
+```
+
+The same app in several bundles is the same store path, so it is
+downloaded (or substituted from a binary cache) once for all devices and
+hosts. `apply --bundle <result>` (or `$DECLAROID_BUNDLE`) installs every
+app found in the bundle from there and falls back to its store for the
+rest (gplay apps, apps added since the last `lock`).
 
 ### `search`: finding a package id
 
