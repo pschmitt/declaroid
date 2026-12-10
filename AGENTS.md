@@ -14,13 +14,15 @@ assets, or a local APK file as the source. Packaged via `flake.nix` +
 `pkgs/declaroid` (a `makeWrapper` derivation) and `pkgs/gplaydl` (not in
 nixpkgs, so vendored here). Zsh completion lives at `completions/_declaroid`.
 
-## Keep the README up to date
+## Keep the docs up to date
 
 **Whenever you change a flag, subcommand, config field, default path, cache
-behavior, or store's fetch/install mechanics in `declaroid`, update
-`README.md` in the same change.** The README is the only documentation this
-project has; treat a behavior change that isn't reflected there as an
-incomplete change, not a follow-up.
+behavior, or store's fetch/install mechanics in `declaroid`, update the
+matching `docs/<topic>.md` in the same change** (and the README's Features
+bullet or Documentation table when a feature or doc is added or removed).
+Treat a behavior change that isn't reflected there as an incomplete change,
+not a follow-up. `README.md` stays short (about 100 lines): pitch, features,
+install, quick start and the docs table; details go to `docs/`.
 
 ## Working on the script
 

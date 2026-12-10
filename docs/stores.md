@@ -1,0 +1,140 @@
+# Stores
+
+## Stores
+
+Each app entry has a `store`, defaulting to whatever the top-level `store:`
+key says (which itself defaults to `gplay` if omitted entirely).
+
+### `gplay` (default)
+
+Uses `gplaydl download <pkg> -o <cache-dir>` to fetch the base APK plus any
+split APKs, then `adb install-multiple`. gplaydl has a quirk where apps
+without a real Play Asset Delivery pack still get a `-asset.apk` file that's
+byte-identical to the base APK -- declaroid detects and skips exact
+duplicate splits by checksum before installing, so this doesn't cause
+`INSTALL_FAILED_INVALID_APK: Split null was defined multiple times`.
+
+If an app has no splits left after deduping (just the base APK), it's
+installed with `adb install -i com.android.vending` instead of
+`install-multiple`, so a later `generate-config` run correctly recognizes it
+as `gplay` (see [Generating a config](commands.md#generating-a-config-from-an-existing-device)).
+This isn't done for split installs: `adb install-multiple -i ... ` was
+tested against a real device and reliably hangs rather than erroring.
+
+### `fdroid`
+
+Uses `fdroidcl install <pkg>` against the target device (via `$ANDROID_SERIAL`,
+which is how fdroidcl itself picks a device). declaroid runs `fdroidcl update`
+once per `apply` invocation if any configured app uses this store.
+fdroidcl manages its own APK cache; declaroid doesn't wrap it in its own
+cache directory.
+
+### `izzyondroid`
+
+[IzzyOnDroid](https://apt.izzysoft.de/fdroid/) is a separate F-Droid-format
+repo (Aliucord, microG, and other apps that don't fit F-Droid's own
+build-from-source policy). Mechanically identical to `fdroid` -- same
+`fdroidcl install`/`fdroidcl search` -- but fdroidcl merges every *enabled*
+repo in a given config into one combined index with no way to scope a
+single command to just one repo, and `fdroidcl repo add` isn't idempotent
+(it errors if the repo's already registered) and permanently mutates
+whichever config it targets. Registering IzzyOnDroid in your real,
+system-wide fdroidcl config would therefore leak its apps into every future
+plain `store: fdroid` search/install too.
+
+To avoid that, every `store: izzyondroid` operation runs through an
+isolated fdroidcl config under
+`${XDG_CACHE_HOME:-$HOME/.cache}/declaroid/fdroidcl-izzyondroid/`, seeded on
+first use with *only* the IzzyOnDroid repo (F-Droid's own default repos are
+removed from it). That isolation is also what makes `search`/`add
+--store izzyondroid` correctly scoped to just IzzyOnDroid results with no
+extra filtering -- there's nothing else registered in that config to mix
+in. Your real `~/.config/fdroidcl` is never touched by this.
+
+### `github`
+
+Fetches an APK straight from a GitHub repo's releases, no F-Droid/Play Store
+listing required. Needs two extra fields on the app entry:
+
+```yaml
+- name: Some App
+  pkg: com.example.app
+  store: github
+  repo: owner/reponame
+  asset: 'some-regex\.apk$'   # optional, default: '\.apk$'
+```
+
+declaroid queries `GET /repos/<repo>/releases/latest` first; if that repo has
+no non-prerelease release (404), it falls back to the most recent entry in
+`GET /repos/<repo>/releases` (including prereleases) -- mirroring what you'd
+get by just looking at the repo's releases page. The `asset` regex is
+matched against release asset filenames via `jq`'s `test()`; it must match
+**exactly one** asset, so narrow it down for repos that publish multiple
+APKs per release (different ABIs, flavors, debug/release builds, etc). Set
+`$GITHUB_TOKEN` to raise the unauthenticated rate limit or access private
+repos.
+
+`pkg` still has to be the real Android package ID (used for the
+already-installed check and as the cache key) -- declaroid doesn't inspect
+the downloaded APK to figure this out for you, so get it from `aapt dump
+badging` or by installing once and checking `adb shell pm list packages`.
+
+### `url`
+
+Downloads a single APK from any direct URL with a plain `curl`, no store
+metadata or authentication of any kind. Needs a `url` on the app entry:
+
+```yaml
+- name: Some App
+  pkg: com.example.app
+  store: url
+  url: https://example.com/path/to/some-app.apk
+  sha256: 88fb0aee...11a5bcf3   # optional; verified against the downloaded file
+```
+
+Like `github`, `pkg` still has to be the real Android package ID -- it's
+used for the already-installed check and as the cache key, not derived from
+the download. No split-APK support (single file only) and no `-i` installer
+attribution, same reasoning as `github`.
+
+If `sha256` is set, the downloaded file's checksum is verified before
+install; a mismatch fails the app and drops the bad file from the cache, so
+the next run re-downloads it instead of repeating the same failure forever.
+
+### `local`
+
+Installs an APK (or split APKs) already sitting on disk -- no download at
+all. Needs a `path` on the app entry:
+
+```yaml
+- name: Some App
+  pkg: com.example.app
+  store: local
+  path: /home/me/apks/some-app.apk        # a single file
+  # path: /home/me/apks/some-app-*.apk    # or a glob matching several splits
+  # path: /home/me/apks/some-app-splits/  # or a directory (every *.apk in it)
+  sha256: 88fb0aee...11a5bcf3             # optional, single file only, see below
+```
+
+Like `gplay`, split APKs are deduped by checksum before `adb install-multiple`.
+
+`sha256`, if set, is verified against the resolved file before install --
+it requires `path` to resolve to exactly one file (a mismatch, or a
+multi-file match with `sha256` set, fails the app rather than guessing
+which file it was meant for).
+
+## Caching
+
+Downloads for `gplay`, `github`, and `url` apps are cached under
+`${XDG_CACHE_HOME:-$HOME/.cache}/declaroid/<package-id>/`, keyed by package
+ID. A cache hit skips the download entirely on the next `apply` run,
+which matters because gplay/github/url downloads can be tens to hundreds of MB.
+Use `-f`/`--force-download` to bypass the cache for one run, or
+`declaroid clear-cache` to wipe it (the whole thing, or just specific
+packages: `declaroid clear-cache com.example.app`).
+
+fdroid apps aren't cached by declaroid -- fdroidcl already caches its own
+downloads. local apps aren't cached either -- there's nothing to download.
+
+`generate-config`'s resolved app names are cached the same way (as
+`<package-id>/.label`), regardless of store.

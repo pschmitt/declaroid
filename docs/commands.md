@@ -1,0 +1,184 @@
+# Commands
+
+```console
+$ declaroid COMMAND [OPTIONS]
+```
+
+## Command list
+
+| Command | Description |
+|---|---|
+| `apply` | Download (if not already cached) and install configured apps and root modules (shows a plan, prompts to confirm) |
+| `uninstall` | Uninstall configured apps (no download) |
+| `diff` | Show which configured apps are installed vs missing, no changes made (`--full`: also list device apps not in the config) |
+| `modules` | Show configured root modules (APatch/Magisk) vs what's on the device, read-only (`--full`: also list device modules not in the config; `apply` actually installs a missing one) |
+| `search QUERY` | Search Google Play and/or F-Droid; no device or config needed |
+| `add QUERY` | Search, then append the picked app to the config (fzf picker if more than one match) |
+| `download QUERY`, `dl`, `fetch` | Search, then download the picked app's APK(s) to `-o`/`--output` (default: `.`); no device or config needed |
+| `lock` | Pin the config's github/url/fdroid/izzyondroid apps to a URL and sha256 in `CONFIG.lock.json` (see [Nix bundles](nix-bundles.md)); `-o FILE` writes elsewhere |
+| `devices`, `list` | List connected adb devices (serial, model, codename, connection) |
+| `clear-cache [PKG...]` | Remove cached APK downloads, all of them or just the given package(s) |
+| `generate-config`, `dump` | Print a YAML config seeded from what's installed on a device |
+
+## Options
+
+| Flag | Applies to | Description |
+|---|---|---|
+| `-c, --config FILE` | all | Path to the apps YAML config |
+| `-d, --device QUERY` | all | Target device (see [device matching](config.md#device-matching)) |
+| `-k, --dry-run, --dryrun` | all | Print what would happen instead of doing it (apply/uninstall/clear-cache: what would be installed/removed; `add`: the YAML entry instead of writing it; `download`: what would be downloaded; `generate-config` with `-o`: print instead of writing the file). No-op on commands that are already read-only (`devices`/`diff`/`modules`/`search`) |
+| `-f, --force-download` | apply, download | Re-download even if a cached copy exists (gplay only for `download` -- fdroid/izzyondroid cache on fdroidcl's own terms) |
+| `-b, --bundle DIR` | apply | Install apps that have a `DIR/<pkg>.apk` from there instead of their store, e.g. a bundle built by `lib.mkBundle` (default: `$DECLAROID_BUNDLE`) |
+| `--enforce` | apply | Also uninstall device apps that aren't in the config (prompts once per device); same as config `enforce: true` |
+| `-g, --grant, --grant-permissions` | apply | Pass `-g` to `adb install`/`install-multiple`, granting every runtime permission at install time instead of prompting later (gplay/github/url/local only, no-op for fdroid/izzyondroid); same as config `grant_permissions: true` |
+| `--reboot` | apply | Reboot the target device(s) at the end if any module(s) were installed (no-op otherwise) |
+| `-y, --yes, --noconfirm, --no-confirm` | apply, apply --enforce, uninstall, clear-cache | Skip the confirmation prompt. Apply's app/module install/uninstall/`--enforce` prompts also accept `m`/manual (`[y/N/m]`), which opens an fzf multi-select to narrow the batch down to specific apps/modules instead of all-or-nothing (requires `fzf`) |
+| `-v, --verbose` | apply | Also log each already-installed app as it's skipped, instead of just a count in the plan |
+| `-o, --output FILE\|DIR` | generate-config, download | generate-config: write to FILE instead of stdout; download: DIR to save the APK(s) in (default: `.`) |
+| `--system` | generate-config | Include system apps too (default: third-party only) |
+| `--no-labels, --fast` | generate-config | Skip app name resolution, use the package id instead |
+| `-j, --jobs N` | generate-config | Resolve up to N app names in parallel (default: 6) |
+| `--full` | diff, modules | Also list device apps/modules that aren't in the config, as `extra` |
+| `--root-framework apatch\|magisk` | apply, modules, generate-config | Force which root framework to use instead of the config's `root.framework`/auto-detection |
+| `--store gplay\|fdroid\|izzyondroid\|any` | search, add, download | Which store(s) to search (default: `any`; `izzyondroid` is opt-in, not part of `any`) |
+| `-l, --limit N` | search, add, download | Max results per store (default: 10) |
+| `--sort-by KEY` | diff, devices | Sort output case-insensitively. diff: `name` (default) or `pkg`. devices: `serial` (default), `model`, `codename`, or `connection` |
+| `--bulk, --all-devices, --all` | all | Target every matching device instead of erroring out on ambiguity |
+| `-h, --help` | all | Show help |
+
+## Generating a config from an existing device
+
+Already have a phone set up the way you want and just want a starting
+`apps.yaml`? `generate-config` lists installed packages (`pm list packages`,
+third-party only by default) and writes one app entry per package:
+
+```console
+$ declaroid generate-config --device redfin -o ~/.config/declaroid/apps.yaml
+```
+
+App names are read from each APK's `application-label` via
+[`aapt2`](https://developer.android.com/tools/aapt2) (part of nixpkgs'
+`aapt` package -- the Nix-built `declaroid` has it out of the box). This
+means pulling every app's `base.apk` off the device, which is slow for large
+apps and adds up across a big app list, so:
+
+- resolution runs in parallel, up to `-j`/`--jobs` apps at a time (default 6)
+- results are cached under `${XDG_CACHE_HOME:-$HOME/.cache}/declaroid/<package-id>/`
+  (the same place APK downloads are cached), so re-running `generate-config`
+  later is instant for any app it already resolved a name for --
+  `declaroid clear-cache [pkg]` clears this too
+- pass `--no-labels`/`--fast` to skip resolution entirely and just use the
+  package ID as the name (also the automatic fallback if `aapt2` isn't
+  installed)
+
+Rename whatever comes out wrong or unhelpful. Apps are written out sorted by
+this resolved name, case-insensitively (falling back to the package ID, same
+as above, wherever a name couldn't be resolved) -- with `--no-labels`/
+`--fast`, that's the same as sorting by package ID, since that's what the
+name is in that case.
+
+`store` is guessed from each app's installer attribution
+(`pm list packages -i`):
+
+| Installer | Detected store |
+|---|---|
+| `com.android.vending` | `gplay` |
+| `org.fdroid.fdroid` | `fdroid` |
+| anything containing `obtainium` | `github`, but Obtainium doesn't expose which repo it used |
+| anything else (`com.google.android.packageinstaller`, `null`, a browser, ...) | unknown -- there's no way to tell `local`/`fdroid`/`github` apart from this alone |
+
+Since `gplay` is overwhelmingly the common case, the generated config sets
+it as the top-level default (`store: gplay`) and only gives an app its own
+`store:` line when it differs from that.
+
+Reinstalling from this config as-is would fail for the last two cases (no
+`repo` to fetch, or no `store` at all), so those entries are written out
+**commented out**, with a `# TODO: ...` line explaining why right above
+them -- fill in the missing piece and uncomment to include them.
+
+Each app also gets a `profile:` (see [Android user/profile targeting](config.md#android-userprofile-targeting))
+if it's installed anywhere other than just the device's current profile:
+`generate-config` enumerates every profile (`pm list users`) and checks
+each app against all of them, so a secondary profile doesn't need to be
+"the" other one -- if a device somehow has three or more, an app installed
+in more than one (but not literally all) still gets `profile: all`, since
+that's the closest value expressible via a single `--user` flag.
+
+A small denylist filters out GMS/AOSP system plumbing that routinely leaks
+into `pm list packages -3` ("third-party") because it's been updated via the
+Play Store at some point (`com.google.android.gms`, `com.android.vending`
+itself, Android Device Policy, Safety Core, and similar background
+components -- see `is_system_plumbing_pkg` in the script). It's a
+best-effort list, not exhaustive; extend it if something obviously-not-an-app
+shows up in your output. Pass `--system` to include system apps in the scan
+in the first place (the denylist still applies on top of that).
+
+Review the output before using it either way -- this is a starting point,
+not a guarantee.
+
+## Table output
+
+`declaroid devices`, `declaroid diff`, and `declaroid search` all render as
+a table: using [tsvtool](https://github.com/pschmitt/tsvtool) if it's on
+`$PATH`, falling back to `column -t` (with a bolded header) otherwise.
+`diff` additionally colors `installed` green, `missing` yellow, `disabled`
+cyan, `unwanted` red, `removed` green, and (with `--full`) `extra` red;
+`search` colors the STORE column. Both are colored
+*after* handing off to tsvtool/`column -t`, not before, so alignment is
+never thrown off by invisible color codes. `search` is the one exception
+that needs color/links embedded *before* rendering (each row's OSC 8
+hyperlink points at a different URL, so it can't be added as a fixed-word
+pass afterward) -- tsvtool strips escape sequences out of its input by
+default, so `render_table` always passes it `--keep-escape-sequences`
+(harmless for devices/diff, which have nothing pre-embedded to begin with).
+
+## `diff --full`: what's installed but not configured
+
+Plain `diff` only ever looks at apps *in the config* and reports
+installed/missing for each. `--full` additionally lists every device app
+that has no matching `pkg:` entry anywhere in the config, as a third status,
+`extra` -- the same GMS/AOSP denylist `generate-config` uses keeps system
+plumbing out of that list. This is a read against the device only (a single
+`pm list packages -3`); it doesn't resolve app names via `aapt2`, so `extra`
+rows show the package id in both the name and pkg columns.
+
+## Install plan and confirmation
+
+`apply` first checks, per device, which configured apps are actually
+missing -- nothing is downloaded or installed yet at this point -- then
+prints that plan (name/pkg/store of each pending app, plus a count of how
+many are already installed) and asks for confirmation before doing anything,
+per device. Already-installed apps are only ever summarized as a count here,
+not logged individually; pass `-v`/`--verbose` to also see each one as it's
+skipped during the actual install pass. Skip the prompt with
+`-y`/`--yes`/`--noconfirm`/`--no-confirm`, or preview it without installing
+anything via `--dry-run`. Declining for a device just skips installing on
+that device -- `--enforce` (below) still runs afterward if requested.
+
+## Uninstall confirmation
+
+`uninstall` lists the apps and device(s) it's about to touch and asks for
+confirmation, unless `--dry-run` or `-y`/`--yes`/`--noconfirm`/`--no-confirm`
+is given.
+
+## `apply --enforce`: removing what's not configured
+
+`apply --enforce` runs the normal install, then -- per device -- finds the
+same "extra" apps `diff --full` would report and offers to uninstall them,
+prompting once for the whole batch (not once per app). Skip the prompt with
+`-y`/`--yes`/`--noconfirm`/`--no-confirm`, or preview it without uninstalling
+anything via `--dry-run`. Root modules get the same treatment: any
+device-installed module with no matching `id:` anywhere in the config is
+offered for removal too (its own separate prompt from the apps one), on
+any device root actually resolves for -- see
+[Root modules](root-modules.md#root-modules-apatchmagisk).
+
+Set `enforce: true` at the top level of the config to make this the default
+for that device/config, instead of having to pass `--enforce` every time:
+
+```yaml
+enforce: true
+```
+
+The CLI flag and the config key OR together -- either one is enough to turn
+it on for a given run.

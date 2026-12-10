@@ -1,0 +1,142 @@
+# Root modules and Xposed
+
+## Root modules (APatch/Magisk)
+
+`declaroid modules` shows which configured root modules -- [APatch](https://github.com/bmax121/APatch)
+APModules or [Magisk](https://github.com/topjohnwu/Magisk) modules, same
+on-disk format for either -- are actually installed/enabled on the device,
+read-only:
+
+```console
+$ declaroid modules
+INF Target device: Pixel_5 (redfin) at 192.0.2.10:42539
+NAME                          ID              VERSION          ENABLED  STATUS
+Play Integrity Fix [INJECT]   playintegrityfix  v4.7-1-inject-s  yes      installed
+Tricky Store                  tricky_store      v1.4.1           yes      installed
+```
+
+`--full` also lists installed-but-unconfigured modules as `extra`, same as
+`diff --full` does for apps. `modules` itself never installs/enables/
+disables/uninstalls anything -- it's read-only drift reporting, exactly
+like `diff` is for apps. All of that lives in `apply` instead, the same
+split apps already have:
+
+- Installs any configured module that isn't already present (a plan
+  first, then a confirmation prompt, skippable with
+  `-y`/`--yes`/`--noconfirm`/`--no-confirm`, previewable with `--dry-run`).
+- Converges `state.disabled:` by touching/removing the module's own
+  `disable` marker file (`/data/adb/modules/<id>/disable`) -- present to
+  disable, absent to enable, checked/changed even for an
+  already-installed module, not just a freshly-installed one (same
+  "install it, then disable" reasoning apps' `state.disabled:` uses).
+- `state.installed: false` uninstalls it (own plan+confirm step, same as
+  apps) by touching its `remove` marker file
+  (`/data/adb/modules/<id>/remove`) -- the actual directory deletion is
+  Magisk/APatch's own job, done during next boot, not something declaroid
+  does directly (an outright `rm -rf` against a mounted module isn't
+  safe, and isn't how either framework expects removal to happen).
+- `apply --enforce` also uninstalls (same `remove` marker) any
+  device-installed module with no matching `id:` entry anywhere in the
+  config, the same "anything undeclared" semantics `--enforce` already
+  has for apps -- minus a small denylist (`is_module_plumbing_id` in the
+  script, the module-side equivalent of apps' GMS/AOSP one above) for
+  auto-generated companion modules a user would never configure directly,
+  currently just Zygisk Next's own `zn_magisk_compat` shim. Without it,
+  `--enforce` would uninstall it and Zygisk Next would just recreate it
+  the next time it runs, forever. `modules --full` applies the same
+  denylist to its own `extra` reporting.
+
+**Every module state change -- install, removal, enable, disable -- only
+takes effect on next boot for both frameworks**: `apply` doesn't reboot
+the device for you either, so a `WRN ... module(s) changed -- reboot the
+device(s) for changes to take effect` reminder is printed instead. Pass
+`--reboot` to turn that reminder into an actual reboot once the run
+finishes -- only of the device(s) that actually had a module change this
+run, not every device `--bulk`/`--all-devices` targeted (a no-op if none
+did).
+
+Config schema:
+
+```yaml
+root:
+  enabled: true|false   # optional; false skips root entirely, no auto-detection
+                         # attempted. Omit to auto-detect whether the device has
+                         # APatch or Magisk at all.
+  framework: apatch|magisk  # optional; skips auto-detection if you already know.
+                             # --root-framework overrides both of these, for a
+                             # single invocation (also works with generate-config
+                             # and apply).
+modules:
+  - id: <module id>       # matches the module's module.prop id= field
+    name: <display name>   # optional, cosmetic only
+    source: github|url|local  # optional, defaults to github -- where `apply`
+                               # fetches the module zip from
+    repo: <owner>/<repo>        # required when source is github
+    asset: <regex>               # (github only) selects the release zip;
+                                  # default '\.zip$', same multi-asset caveat
+                                  # as apps' asset: (see below)
+    url: <http(s) URL>            # required when source is url
+    path: <file, glob, or dir>     # required when source is local
+    state:
+      installed: false             # optional; uninstall (remove marker) if
+                                     # present, skip installing if not -- same
+                                     # semantics as apps' state.installed:
+      disabled: true                # optional; disable (marker file) if
+                                      # installed -- same semantics as apps'
+                                      # state.disabled:
+```
+
+Framework detection (when `root.framework` isn't set) probes the device
+directly for the `apd`/`magisk` CLI binary through a root shell, not for
+either framework's own app package -- Magisk supports hiding/repackaging
+its manager app specifically to evade exactly that kind of check (confirmed
+against a real device: Magisk fully installed and running, `pm list
+packages com.topjohnwu.magisk` found nothing).
+
+`generate-config` picks this up automatically too: if a framework is
+detected, the generated config gets a `root:` section and a `modules:`
+list seeded from whatever's actually installed (skipped entirely for a
+non-rooted device -- no empty `root:`/`modules:` clutter).
+
+```console
+$ declaroid apply
+INF Target device: MI_PAD_4 (clover) at 192.0.2.10:37819
+OK Nothing to install on 192.0.2.10:37819 (30 already installed)
+Module install plan for 192.0.2.10:37819: 1 module(s) to install
+  Play Integrity Fix [INJECT] (playintegrityfix) [github]
+Install these 1 module(s) on 192.0.2.10:37819? [y/N/m] y
+INF Installing module Play Integrity Fix [INJECT] (playintegrityfix) [github]
+INF Using latest release for KOWX712/PlayIntegrityFix
+INF Downloading PlayIntegrityFix_v4.7-1-inject-s.zip
+OK Play Integrity Fix [INJECT] (playintegrityfix) installed
+OK All modules processed successfully
+WRN 1 module(s) changed -- reboot the device(s) for changes to take effect
+```
+
+## `xposed:` -- Xposed module state and scope (Vector/LSPosed)
+
+An app that is an Xposed module can declare whether it's enabled and which
+apps it hooks. `apply` converges both through the CLI of the
+[Vector](https://github.com/JingMatrix/Vector) framework (LSPosed's
+successor, installed as the `zygisk_vector` root module), as root:
+
+```yaml
+apps:
+  - name: "Enable Screenshot"
+    pkg: io.github.lsposed.disableflagsecure
+    store: github
+    repo: LSPosed/DisableFlagSecure
+    xposed:
+      scope: [system, com.android.systemui]   # pkg or pkg/USER (default 0)
+```
+
+- `xposed:` enables the module; `xposed.enabled: false` disables it.
+- `xposed.scope` replaces the module's whole scope with this list (`system`
+  is the System Framework); `[]` clears it. Without `scope:` the scope is
+  left alone.
+- Changes are made only where the device differs, and count like module
+  changes: a reboot applies them (`--reboot`, or the reminder at the end).
+- An app Vector doesn't list as a module yet (just installed, or not a
+  module) is reported and skipped; the next `apply` picks it up.
+- Without root (`root.enabled: false`) or without Vector's CLI
+  (`/data/adb/lspd/cli`), `xposed:` settings are skipped with a warning.

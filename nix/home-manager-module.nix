@@ -29,7 +29,7 @@ in
       example = lib.literalExpression ''"path:''${config.home.homeDirectory}/dotfiles#android-apks"'';
       description = ''
         APK bundle `declaroid apply` installs from (see `lib.mkBundle` and
-        the README's `lock` section), written to
+        docs/nix-bundles.md), written to
         `''${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/bundle`.
 
         A package puts the bundle into the Home Manager closure. A string
@@ -49,7 +49,7 @@ in
         invoked with no `-c`/`--config`. Symlinked directly with
         `mkOutOfStoreSymlink` rather than copied into the Nix store: a
         *meta-config*'s `configs:` fan-out list (see declaroid's own
-        README) is resolved relative to the config file's own on-disk
+        docs/config.md) is resolved relative to the config file's own on-disk
         directory, which only exists in a real checkout -- a store copy
         would have no sibling device files to find.
 

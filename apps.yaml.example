@@ -7,7 +7,7 @@
 # entries first (in listed order, recursively), then this file's own --
 # plain concatenation, no override/dedup by pkg/id. Only applies to
 # apply/uninstall/diff/modules; add/download always read (and add writes)
-# this exact file, ignoring imports:. See README.md for the full writeup.
+# this exact file, ignoring imports:. See docs/config.md for the full writeup.
 # imports:
 #   - common-apps.yaml
 #   - common-modules.yaml
@@ -106,7 +106,7 @@ apps:
 # adds missing entries; already-tracked ones are left untouched. settings:
 # keys are Obtainium's own upstream setting names, used verbatim (e.g.
 # includePrereleases: true for a repo whose only release(s) are marked
-# prerelease on GitHub). See README.md for the full writeup.
+# prerelease on GitHub). See docs/obtainium.md for the full writeup.
 # obtainium:
 #   - pkg: com.kieronquinn.app.smartspacer
 #     url: "https://github.com/KieronQuinn/Smartspacer"
