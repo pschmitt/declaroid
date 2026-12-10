@@ -26,6 +26,11 @@ setup() {
     printf '%s\n' "$(printf 'c%.0s' {1..64})"
   }
 
+  # shellcheck disable=SC2329
+  gplay_current_version_code() { printf '%s\n' "${FAKE_VC:-85022643}"; }
+  # shellcheck disable=SC2329
+  gplay_nar_hash() { printf '%s %s\n' "$1" "$2" >> "$BATS_TEST_TMPDIR/hashed"; printf 'sha256-%s=\n' "$(printf 'e%.0s' {1..43})"; }
+
   CONFIG="$BATS_TEST_TMPDIR/devices/phone.yaml"
   mkdir -p "$(dirname "$CONFIG")"
   cp "$(fixture lock.yaml)" "$CONFIG"
@@ -38,13 +43,14 @@ setup() {
   [ "$output" = "dir/x.lock.json" ]
 }
 
-@test "lock: pins github/url apps, skips gplay and unwanted apps" {
+@test "lock: pins github/url apps and gplay apps, skips unwanted apps" {
   run cmd_lock -c "$CONFIG"
   # com.example.broken cannot be resolved
   [ "$status" -eq 1 ]
   lock="$BATS_TEST_TMPDIR/devices/phone.lock.json"
   [ "$(jq -r '.version' "$lock")" = 1 ]
-  [ "$(jq -r '.apps | keys | join(" ")' "$lock")" = "com.example.gh com.example.olddigest com.example.url" ]
+  [ "$(jq -r '.apps | keys | join(" ")' "$lock")" = "com.example.gh com.example.olddigest com.example.play com.example.url" ]
+  [ "$(jq -c '.apps["com.example.play"]' "$lock")" = "{\"arch\":\"arm64\",\"hash\":\"sha256-$(printf 'e%.0s' {1..43})=\",\"store\":\"gplay\",\"versionCode\":85022643}" ]
   [ "$(jq -r '.apps["com.example.gh"].sha256' "$lock")" = "$(printf 'b%.0s' {1..64})" ]
   [ "$(jq -r '.apps["com.example.gh"].version' "$lock")" = v1 ]
   # no digest from GitHub: hashed from the download
@@ -125,4 +131,53 @@ setup() {
   run resolve_bundle_dir 'path:/cfg#broken'
   [ "$status" -eq 0 ]
   [[ "$output" == *"installing from the stores"* ]]
+}
+
+@test "lock: a gplay app at an unchanged version code is not downloaded again" {
+  lock="$BATS_TEST_TMPDIR/devices/phone.lock.json"
+  printf '{"version":1,"apps":{"com.example.play":{"store":"gplay","versionCode":85022643,"arch":"arm64","hash":"sha256-old="}}}\n' > "$lock"
+  run cmd_lock -c "$CONFIG"
+  [ ! -e "$BATS_TEST_TMPDIR/hashed" ]
+  [ "$(jq -r '.apps["com.example.play"].hash' "$lock")" = "sha256-old=" ]
+
+  # a new version code: hashed again
+  FAKE_VC=85100000 run cmd_lock -c "$CONFIG"
+  grep -qx 'com.example.play 85100000' "$BATS_TEST_TMPDIR/hashed"
+  [ "$(jq -r '.apps["com.example.play"].versionCode' "$lock")" = 85100000 ]
+}
+
+@test "lock: a gplay lookup that fails keeps the previous entry" {
+  # shellcheck disable=SC2329
+  gplay_current_version_code() { return 1; }
+  lock="$BATS_TEST_TMPDIR/devices/phone.lock.json"
+  printf '{"version":1,"apps":{"com.example.play":{"store":"gplay","versionCode":1,"arch":"arm64","hash":"sha256-old="}}}\n' > "$lock"
+  run cmd_lock -c "$CONFIG"
+  [ "$status" -eq 1 ]
+  [ "$(jq -r '.apps["com.example.play"].versionCode' "$lock")" = 1 ]
+}
+
+@test "install_app: a bundled gplay app (a directory) installs its splits" {
+  # shellcheck disable=SC2329
+  is_installed() { return 1; }
+  # shellcheck disable=SC2329
+  install_splits() { printf '%s\n' "$*" > "$BATS_TEST_TMPDIR/installed"; }
+  # shellcheck disable=SC2329
+  install_gplay() { touch "$BATS_TEST_TMPDIR/fetched"; }
+  # shellcheck disable=SC2329
+  sync_app_disabled_state() { return 0; }
+  # shellcheck disable=SC2034 # read by install_app
+  local -A INSTALL_ONLY_PKGS=()
+  # shellcheck disable=SC2034 # read by install_app
+  BUNDLE_DIR="$BATS_TEST_TMPDIR/bundle"
+  mkdir -p "$BUNDLE_DIR/com.example.play"
+  # shellcheck disable=SC2034
+  CURRENT_NAME="Play app" CURRENT_PKG=com.example.play CURRENT_STORE=gplay CURRENT_STATE_INSTALLED=true DRY_RUN="" VERBOSE="" DEVICE_SERIAL=fake
+
+  install_app > /dev/null 2>&1
+  [ "$(cat "$BATS_TEST_TMPDIR/installed")" = "com.android.vending $BUNDLE_DIR/com.example.play" ]
+  [ ! -e "$BATS_TEST_TMPDIR/fetched" ]
+
+  rm "$BATS_TEST_TMPDIR/installed"
+  DRY_RUN=1 run install_app
+  [[ "$output" == *"would install com.example.play via the bundle"* ]]
 }

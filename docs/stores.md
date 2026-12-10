@@ -21,6 +21,12 @@ as `gplay` (see [Generating a config](commands.md#generating-a-config-from-an-ex
 This isn't done for split installs: `adb install-multiple -i ... ` was
 tested against a real device and reliably hangs rather than erroring.
 
+`declaroid lock` can pin a gplay app to a version code and the NAR hash of its
+download (arm64, base + splits + extras), and `lib.mkBundle` builds it as a
+fixed-output derivation, so Nix fetches it once and caches it (see
+[Nix bundles](nix-bundles.md)). `apply` then installs the bundled directory
+through the same split-install path instead of downloading.
+
 ### `fdroid`
 
 Uses `fdroidcl install <pkg>` against the target device (via `$ANDROID_SERIAL`,

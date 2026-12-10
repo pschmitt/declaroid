@@ -48,7 +48,11 @@
 
       # lib.mkBundle pkgs { lockFile = ./android/mp4.lock.json; } -- the
       # APKs of a declaroid lock file as one directory (see nix/bundle.nix).
-      lib.mkBundle = pkgs: pkgs.callPackage ./nix/bundle.nix { };
+      lib.mkBundle =
+        pkgs:
+        pkgs.callPackage ./nix/bundle.nix {
+          gplaydl = self.packages.${pkgs.stdenv.hostPlatform.system}.gplaydl;
+        };
 
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
 

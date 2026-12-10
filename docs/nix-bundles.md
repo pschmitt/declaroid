@@ -13,8 +13,15 @@ write elsewhere):
   none).
 - `fdroid`/`izzyondroid`: the APK fdroidcl picks, after refreshing the
   repo index once per run.
-- `gplay` and `local` apps are not locked: Play needs an authenticated
-  download, so those stay on declaroid's own cache.
+- `gplay`: the version code Google Play serves now (`gplaydl info`), the
+  architecture (`arm64`) and the SRI NAR hash of the directory
+  `gplaydl download PKG -a arm64 -v VERSIONCODE` fills (base APK, splits and
+  extras, as `apply` installs them). `lock` downloads it once into a
+  temporary directory under the cache root to hash it, and not again while
+  the version code is unchanged. The entry is
+  `{"store": "gplay", "versionCode": 85124331, "arch": "arm64", "hash": "sha256-..."}`.
+  It needs `gplaydl` and `nix` on the PATH.
+- `local` apps are not locked: they already name a file.
 
 `if:` conditions are not evaluated, so one lock covers every device a
 config can match; apps with `state.installed: false` are left out. A
@@ -24,7 +31,13 @@ in place (a rolling `latest` or nightly tag) fails the Nix fetch with a
 hash mismatch until the next `lock`.
 
 The flake's `lib.mkBundle` turns a lock file into one directory of APKs,
-`<pkg>.apk` each, every one a fixed-output `fetchurl`:
+`<pkg>.apk` each, every one a fixed-output `fetchurl`. A Google Play app is
+instead a directory `<pkg>/` of base and split APKs: a fixed-output
+derivation (`outputHashMode = "recursive"`) whose builder runs `gplaydl`
+(the flake's own, passed in by `lib.mkBundle`) with the pinned version code.
+Once built and pushed to a binary cache, hosts substitute it even after Play
+stops serving that version; building it anew needs Play to still serve it
+and an anonymous token from the dispenser:
 
 ```nix
 declaroid.lib.mkBundle pkgs {
@@ -39,8 +52,11 @@ one). The same app in several bundles is the same store path, so it is
 downloaded (or substituted from a binary cache) once for all devices and
 hosts.
 
-`apply` installs every app found in the bundle from there and falls back
-to its store for the rest (gplay apps, apps added since the last `lock`).
+`apply` installs every app found in the bundle from there (a `<pkg>/`
+directory with `adb install-multiple`, like a gplay download) and falls back
+to its store for the rest (apps added since the last `lock`). A rebuilt
+gplay fixed-output derivation fails with a hash mismatch if the Play
+dispenser's device profile delivers a different set of splits; `lock` again.
 The bundle is, in this order: `--bundle`, `$DECLAROID_BUNDLE`, or
 `${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/bundle`. Each can be a
 directory or a flake installable (`path:/home/me/dotfiles#android-apks`),

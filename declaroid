@@ -165,8 +165,9 @@ ${C_BOLD}Commands:${C_RESET}
   ${C_CYAN}diff${C_RESET}        Show which configured apps are installed vs missing, no changes made
               (--full also lists device apps that aren't in the config)
   ${C_CYAN}lock${C_RESET}        Pin the config's github/url/fdroid/izzyondroid apps to a URL
-              and sha256 in CONFIG.lock.json, for Nix (lib.mkBundle) to
-              fetch; gplay and local apps are not locked (-o FILE elsewhere)
+              and sha256, and gplay apps to a version code and NAR hash,
+              in CONFIG.lock.json, for Nix (lib.mkBundle) to fetch; local
+              apps are not locked (-o FILE elsewhere)
   ${C_CYAN}modules${C_RESET}     Show configured root modules (APatch APModules/Magisk modules)
               vs what's actually on the device, read-only, no changes made
               (--full also lists device modules that aren't in the config;
@@ -2615,16 +2616,76 @@ sha256_of_url() {
   rm -f "$tmp"
 }
 
-# Prints the lock entry (one JSON object: store, url, sha256, version) of
-# the CURRENT_* app. Returns 3 for stores that are not locked: gplay needs
-# an authenticated download (it stays on declaroid's own cache), local
-# already names a file. F-Droid/IzzyOnDroid entries come from fdroidcl's
-# own download: its file name is the repo's apkName, so the URL is the
-# repo's plus that name.
+# Architecture gplaydl downloads for (its own default); recorded in the
+# lock so a later change of the default shows up as a different entry.
+GPLAY_LOCK_ARCH=arm64
+
+# Prints the version code Google Play currently serves for $1, from the
+# last parenthesized number of `gplaydl info`'s "Version" row
+# ("10.0 (1037890124) (85124331)").
+gplay_current_version_code() {
+  local pkg="$1" out
+  out="$(COLUMNS=1000 NO_COLOR=1 gplaydl info "$pkg" 2>/dev/null)" || return 1
+  sed -nE '/Version/ s/.*\(([0-9]+)\)[^()]*$/\1/p' <<< "$out" | head -n1
+}
+
+# Downloads version code $2 of $1 the way `apply` does (base + splits +
+# extras, $GPLAY_LOCK_ARCH) into a temporary directory under $CACHE_ROOT
+# and prints its SRI NAR hash (`nix hash path`), which is what the
+# fixed-output derivation in nix/bundle.nix must produce.
+gplay_nar_hash() {
+  local pkg="$1" version_code="$2" tmp hash
+  mkdir -p "$CACHE_ROOT"
+  tmp="$(mktemp -d "$CACHE_ROOT/lock.XXXXXX")" || return 1
+  if ! gplaydl download "$pkg" -o "$tmp" -a "$GPLAY_LOCK_ARCH" -v "$version_code" >&2
+  then
+    rm -rf "$tmp"
+    log_error "Failed to download $pkg ($version_code)"
+    return 1
+  fi
+  hash="$(nix --extra-experimental-features nix-command hash path "$tmp")" || { rm -rf "$tmp"; return 1; }
+  rm -rf "$tmp"
+  printf '%s\n' "$hash"
+}
+
+# Prints the lock entry (one JSON object) of the CURRENT_* app: store, url,
+# sha256 and optionally version; for gplay store, versionCode, arch and
+# the SRI NAR hash of the download directory instead. Returns 3 for stores
+# that are not locked: local already names a file. F-Droid/IzzyOnDroid
+# entries come from fdroidcl's own download: its file name is the repo's
+# apkName, so the URL is the repo's plus that name. A gplay app whose
+# version code and arch are unchanged since $LOCK_PREVIOUS is not
+# downloaded again.
 lock_entry() {
   local url="" sha256="" version="" asset digest path repo_url
 
   case "$CURRENT_STORE" in
+    gplay)
+      local version_code prev_vc prev_arch hash
+      version_code="$(gplay_current_version_code "$CURRENT_PKG")"
+      if [[ ! "$version_code" =~ ^[0-9]+$ ]]
+      then
+        log_error "$CURRENT_PKG: cannot determine the current Google Play version code"
+        return 1
+      fi
+      local prev_json="${LOCK_PREVIOUS:-}"
+      [[ -n "$prev_json" ]] || prev_json='{}'
+      prev_vc="$(jq -r --arg p "$CURRENT_PKG" '.[$p].versionCode // empty' <<< "$prev_json")"
+      prev_arch="$(jq -r --arg p "$CURRENT_PKG" '.[$p].arch // empty' <<< "$prev_json")"
+      hash="$(jq -r --arg p "$CURRENT_PKG" '.[$p].hash // empty' <<< "$prev_json")"
+      if [[ "$prev_vc" != "$version_code" || "$prev_arch" != "$GPLAY_LOCK_ARCH" || -z "$hash" ]]
+      then
+        hash="$(gplay_nar_hash "$CURRENT_PKG" "$version_code")" || return 1
+      fi
+      if [[ ! "$hash" =~ ^sha256- ]]
+      then
+        log_error "$CURRENT_PKG: no usable hash for the download"
+        return 1
+      fi
+      jq -cn --argjson vc "$version_code" --arg arch "$GPLAY_LOCK_ARCH" --arg hash "$hash" \
+        '{store: "gplay", versionCode: $vc, arch: $arch, hash: $hash}'
+      return 0
+      ;;
     github)
       if [[ -z "$CURRENT_REPO" ]]
       then
@@ -2691,7 +2752,7 @@ lock_entry() {
 }
 
 # `lock`: pins every app of the config that Nix can fetch (github, url,
-# fdroid, izzyondroid) to a URL and sha256 in the config's lock file (see
+# fdroid, izzyondroid: URL and sha256; gplay: version code and NAR hash) in the config's lock file (see
 # lock_file_for). Apps with `state.installed: false` are left out; `if:`
 # conditions are not evaluated (no device needed), so the lock covers
 # every device the config could match. A failed lookup keeps the app's
@@ -2742,6 +2803,8 @@ cmd_lock() {
 
   local previous='{}'
   [[ -f "$output" ]] && previous="$(jq -c '.apps // {}' "$output")"
+  # shellcheck disable=SC2034 # read by lock_entry
+  local LOCK_PREVIOUS="$previous"
 
   local -a rows
   mapfile -t rows < <(app_rows "$config")
@@ -2795,14 +2858,32 @@ install_app() {
   else
     log_step "Installing $CURRENT_NAME ($CURRENT_PKG) [$CURRENT_STORE]"
 
-    local bundled=""
-    [[ -n "${BUNDLE_DIR:-}" && -f "$BUNDLE_DIR/$CURRENT_PKG.apk" ]] && bundled="$BUNDLE_DIR/$CURRENT_PKG.apk"
+    local bundled="" bundled_dir=""
+    if [[ -n "${BUNDLE_DIR:-}" ]]
+    then
+      if [[ -f "$BUNDLE_DIR/$CURRENT_PKG.apk" ]]
+      then
+        bundled="$BUNDLE_DIR/$CURRENT_PKG.apk"
+      elif [[ -d "$BUNDLE_DIR/$CURRENT_PKG" ]]
+      then
+        # A gplay app: a directory of base + split APKs.
+        bundled_dir="$BUNDLE_DIR/$CURRENT_PKG"
+      fi
+    fi
 
     if [[ -n "$DRY_RUN" ]]
     then
       local via="$CURRENT_STORE"
-      [[ -n "$bundled" ]] && via="the bundle"
+      [[ -n "$bundled" || -n "$bundled_dir" ]] && via="the bundle"
       printf '  would install %s via %s\n' "$CURRENT_PKG" "$via"
+    elif [[ -n "$bundled_dir" ]]
+    then
+      if install_splits com.android.vending "$bundled_dir"
+      then
+        log_ok "$CURRENT_NAME ($CURRENT_PKG) installed from the bundle"
+      else
+        rc=1
+      fi
     elif [[ -n "$bundled" ]]
     then
       # From a Nix-built bundle (see `lock` and lib.mkBundle): a pinned,

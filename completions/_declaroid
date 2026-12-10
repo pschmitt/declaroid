@@ -58,7 +58,7 @@ _declaroid_commands() {
     'apply:Download (if needed) and install configured apps'
     'uninstall:Uninstall configured apps (no download)'
     'diff:Show installed vs missing apps, no changes made'
-    'lock:Pin github/url/fdroid apps to URL and sha256 for Nix'
+    'lock:Pin github/url/fdroid/gplay apps to hashes for Nix'
     'modules:Show configured vs installed root modules (APatch/Magisk), no changes made'
     'search:Search Google Play and/or F-Droid'
     'add:Search, then append the picked app to the config'
