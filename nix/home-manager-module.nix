@@ -75,7 +75,7 @@ let
       mkdir -p "$out/devices"
       cp ${
         yaml.generate "apps.yaml" {
-          configs = map (name: "devices/${name}.yaml") (builtins.attrNames cfg.devices);
+          configs = map (name: "devices/${name}.yaml") (builtins.attrNames cfg.devices) ++ cfg.extraConfigs;
         }
       } "$out/apps.yaml"
     ''
@@ -152,6 +152,17 @@ in
         `''${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/apps.yaml`, a meta
         config that applies them all, and their `apk`s and `lockFile`s
         become the default `bundle`. Conflicts with `configPath`.
+      '';
+    };
+
+    extraConfigs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = lib.literalExpression ''[ "''${config.home.homeDirectory}/dotfiles/android/tablet.yaml" ]'';
+      description = ''
+        Absolute paths of device configs kept as YAML (for example in a
+        checkout), applied together with `devices` by the generated meta
+        config. Lets devices move to Nix one at a time.
       '';
     };
 

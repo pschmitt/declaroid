@@ -44,6 +44,7 @@ let
       {
         programs.declaroid = {
           enable = true;
+          extraConfigs = [ "/home/me/android/tablet.yaml" ];
           devices.phone = {
             device = "redfin";
             store = "gplay";
@@ -78,6 +79,7 @@ pkgs.runCommand "declaroid-hm-module"
     apps=${xdg.configFile."declaroid/apps.yaml".source}
     dir=$(dirname "$(realpath "$apps")")
     [ "$(yq -r '.configs[0]' "$apps")" = devices/phone.yaml ]
+    [ "$(yq -r '.configs[1]' "$apps")" = /home/me/android/tablet.yaml ]
     phone="$dir/devices/phone.yaml"
     [ "$(yq -r '.device' "$phone")" = redfin ]
     [ "$(yq -r '.enforce' "$phone")" = true ]
