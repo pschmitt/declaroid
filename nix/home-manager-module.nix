@@ -23,6 +23,22 @@ in
       description = "The declaroid package to install.";
     };
 
+    bundle = lib.mkOption {
+      type = lib.types.nullOr (lib.types.either lib.types.str lib.types.package);
+      default = null;
+      example = lib.literalExpression ''"path:''${config.home.homeDirectory}/dotfiles#android-apks"'';
+      description = ''
+        APK bundle `declaroid apply` installs from (see `lib.mkBundle` and
+        the README's `lock` section), written to
+        `''${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/bundle`.
+
+        A package puts the bundle into the Home Manager closure. A string
+        is a flake installable that `apply` builds when it runs: the APKs
+        are then substituted (or fetched) only on the hosts that actually
+        run `apply`, and only once per change.
+      '';
+    };
+
     configPath = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
@@ -56,6 +72,10 @@ in
 
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
+
+    xdg.configFile."declaroid/bundle" = lib.mkIf (cfg.bundle != null) (
+      if lib.isString cfg.bundle then { text = cfg.bundle + "\n"; } else { source = cfg.bundle; }
+    );
 
     xdg.configFile."declaroid/apps.yaml" = lib.mkIf (cfg.configPath != null) {
       source = config.lib.file.mkOutOfStoreSymlink cfg.configPath;

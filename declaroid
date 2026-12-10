@@ -2545,6 +2545,52 @@ sync_app_disabled_state() {
 # subset of PLAN_PENDING -- every other app still runs the full pass below
 # it, just with the actual install attempt skipped, so state.disabled:
 # convergence keeps happening for apps the user didn't select too.
+# Resolves where `apply` takes bundled APKs from and prints the directory
+# (nothing when there is no bundle). $1 is --bundle's value, else
+# $DECLAROID_BUNDLE, else ${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/bundle
+# (what the Home Manager module's `bundle` option manages). A directory is
+# used as is; a value with a `#` (or a regular file holding one) is a flake
+# installable, built with `nix build` -- substituted from a binary cache
+# when one has it, so the APKs need not be in any closure beforehand. A
+# bundle that cannot be built is a warning: apply falls back to the stores.
+resolve_bundle_dir() {
+  local value="$1"
+  local default="${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/bundle"
+
+  if [[ -z "$value" ]]
+  then
+    if [[ -d "$default" ]]
+    then
+      value="$default"
+    elif [[ -f "$default" ]]
+    then
+      value="$(head -n1 "$default")"
+    fi
+  fi
+  [[ -n "$value" ]] || return 0
+
+  if [[ -d "$value" ]]
+  then
+    printf '%s\n' "$value"
+    return 0
+  fi
+
+  if [[ "$value" == *#* ]]
+  then
+    local out
+    log_step "Building the APK bundle $value"
+    if out="$(nix build --no-link --print-out-paths "$value" | tail -n1)" && [[ -d "$out" ]]
+    then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    log_warn "Cannot build the APK bundle $value, installing from the stores"
+    return 0
+  fi
+
+  log_warn "APK bundle $value is neither a directory nor a flake installable, ignoring it"
+}
+
 # The lock file that belongs to CONFIG: the same path with .lock.json
 # instead of the YAML extension (android/mp4.yaml -> android/mp4.lock.json).
 lock_file_for() {
@@ -3704,6 +3750,15 @@ cmd_apply() {
   esac
 
   check_deps adb yq sha256sum
+
+  # Resolved once, before a meta config fans out: the exported directory is
+  # what every leaf's own apply then picks up (no second nix build).
+  if [[ -z "${DECLAROID_BUNDLE_RESOLVED:-}" ]]
+  then
+    BUNDLE_DIR="$(resolve_bundle_dir "$BUNDLE_DIR")"
+    [[ -n "$BUNDLE_DIR" ]] && log_step "Using the APK bundle $BUNDLE_DIR"
+    export DECLAROID_BUNDLE="$BUNDLE_DIR" DECLAROID_BUNDLE_RESOLVED=1
+  fi
 
   if ! resolve_or_dispatch_config cmd_apply "$config" "${orig_args[@]}"
   then

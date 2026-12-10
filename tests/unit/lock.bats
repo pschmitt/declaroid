@@ -90,3 +90,39 @@ setup() {
   [ -e "$BATS_TEST_TMPDIR/fetched" ]
   [ ! -e "$BATS_TEST_TMPDIR/installed" ]
 }
+
+@test "resolve_bundle_dir: explicit dir, default dir, default installable, none" {
+  # shellcheck disable=SC2329
+  nix() { printf '%s\n' "$*" > "$BATS_TEST_TMPDIR/nix_args"; printf '%s\n' "$BATS_TEST_TMPDIR/built"; }
+  mkdir -p "$BATS_TEST_TMPDIR/explicit" "$BATS_TEST_TMPDIR/built"
+  export XDG_CONFIG_HOME="$BATS_TEST_TMPDIR/xdg"
+
+  run resolve_bundle_dir "$BATS_TEST_TMPDIR/explicit"
+  [ "$output" = "$BATS_TEST_TMPDIR/explicit" ]
+
+  # nothing configured: no bundle
+  run resolve_bundle_dir ""
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+
+  # the Home Manager module's file: a flake installable, built on demand
+  mkdir -p "$XDG_CONFIG_HOME/declaroid"
+  printf 'path:/cfg#android-apks\n' > "$XDG_CONFIG_HOME/declaroid/bundle"
+  run resolve_bundle_dir ""
+  [ "${lines[-1]}" = "$BATS_TEST_TMPDIR/built" ]
+  grep -qx 'build --no-link --print-out-paths path:/cfg#android-apks' "$BATS_TEST_TMPDIR/nix_args"
+
+  # ... or a directory
+  rm "$XDG_CONFIG_HOME/declaroid/bundle"
+  ln -s "$BATS_TEST_TMPDIR/explicit" "$XDG_CONFIG_HOME/declaroid/bundle"
+  run resolve_bundle_dir ""
+  [ "$output" = "$XDG_CONFIG_HOME/declaroid/bundle" ]
+}
+
+@test "resolve_bundle_dir: a bundle that cannot be built is only a warning" {
+  # shellcheck disable=SC2329
+  nix() { return 1; }
+  run resolve_bundle_dir 'path:/cfg#broken'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"installing from the stores"* ]]
+}

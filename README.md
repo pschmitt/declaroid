@@ -117,6 +117,8 @@ package and (optionally) manages
     # description for why (meta-configs' configs: entries need real
     # sibling files on disk).
     configPath = "${config.home.homeDirectory}/dotfiles/android/all.yaml";
+    # Optional: install from a Nix-built APK bundle (see `lock`).
+    bundle = "path:${config.home.homeDirectory}/dotfiles#android-apks";
   };
 }
 ```
@@ -952,11 +954,28 @@ declaroid.lib.mkBundle pkgs {
 }
 ```
 
-The same app in several bundles is the same store path, so it is
+`lockFiles = [ ./android/mp4.lock.json ./android/zf10.lock.json ]` merges
+several locks into one bundle (the last one wins for an app in more than
+one). The same app in several bundles is the same store path, so it is
 downloaded (or substituted from a binary cache) once for all devices and
-hosts. `apply --bundle <result>` (or `$DECLAROID_BUNDLE`) installs every
-app found in the bundle from there and falls back to its store for the
-rest (gplay apps, apps added since the last `lock`).
+hosts.
+
+`apply` installs every app found in the bundle from there and falls back
+to its store for the rest (gplay apps, apps added since the last `lock`).
+The bundle is, in this order: `--bundle`, `$DECLAROID_BUNDLE`, or
+`${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/bundle`. Each can be a
+directory or a flake installable (`path:/home/me/dotfiles#android-apks`),
+which `apply` builds with `nix build` first; a bundle that cannot be built
+is a warning, not an error. The Home Manager module's `bundle` option
+writes that file:
+
+```nix
+programs.declaroid.bundle = "path:${config.home.homeDirectory}/dotfiles#android-apks";
+```
+
+A string keeps the APKs out of the Home Manager closure: only hosts that
+run `apply` substitute them, when they do. Set it to the bundle package
+itself to put them into the closure instead.
 
 ### `search`: finding a package id
 
