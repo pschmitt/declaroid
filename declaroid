@@ -1174,6 +1174,19 @@ maybe_run_adb_stop_cmd() {
 # comment on `su -c`), so a $pkg containing a shell metacharacter would
 # otherwise be interpreted by the device's shell instead of being passed
 # through literally to `pm`.
+# Prints com.android.vending when the target device has the Play Store,
+# else nothing: the installer recorded for gplay apps, so Play keeps them
+# updated. Checked once per device and run.
+declare -gA PLAY_INSTALLER_CACHE=()
+play_installer() {
+  if [[ -z "${PLAY_INSTALLER_CACHE[$DEVICE_SERIAL]+set}" ]]
+  then
+    PLAY_INSTALLER_CACHE[$DEVICE_SERIAL]=""
+    is_installed "$DEVICE_SERIAL" com.android.vending && PLAY_INSTALLER_CACHE[$DEVICE_SERIAL]=com.android.vending
+  fi
+  printf '%s\n' "${PLAY_INSTALLER_CACHE[$DEVICE_SERIAL]}"
+}
+
 is_installed() {
   local device="$1"
   local pkg="$2"
@@ -1448,11 +1461,9 @@ fetch_app() {
 #
 # Separately: `adb install-multiple -i <id> -r <files...>` was tested and
 # reliably *hangs* instead of erroring, regardless of flag order, even with
-# a real installer id. So -i is only ever used for the single-APK case,
-# routed through plain `install`; a real split install always goes through
-# `install-multiple` with no installer attribution at all (matching prior
-# behavior). Don't add -i to the install-multiple branch without re-testing
-# against a real device first.
+# a real installer id. So a split install with an installer goes through
+# an on-device installer session instead (install_session); without one,
+# it stays `install-multiple`.
 #
 # --user "$TARGET_USER" is passed to both branches when set (see
 # resolve_target_user): on a device with a secondary/managed profile (a
@@ -1502,9 +1513,78 @@ install_apk_files() {
   if [[ ${#keep_files[@]} -eq 1 && -n "$installer" ]]
   then
     adb -s "$DEVICE_SERIAL" install -r "${user_args[@]}" "${grant_args[@]}" -i "$installer" "${keep_files[0]}"
+  elif [[ -n "$installer" ]]
+  then
+    install_session "$installer" "${user_args[@]}" "${grant_args[@]}" -- "${keep_files[@]}"
   else
     adb -s "$DEVICE_SERIAL" install-multiple -r "${user_args[@]}" "${grant_args[@]}" "${keep_files[@]}"
   fi
+}
+
+# Installs split APKs through a package installer session on the device
+# (pm install-create/-write/-commit), which, unlike `adb install-multiple
+# -i`, records the installer: `install_session INSTALLER [pm args...] --
+# FILES...`. The files are pushed to a private directory under
+# /data/local/tmp first and removed afterwards.
+install_session() {
+  local installer="$1"
+  shift
+  local -a pm_args=()
+  while [[ $# -gt 0 && "$1" != -- ]]
+  do
+    pm_args+=("$1")
+    shift
+  done
+  shift
+  local -a files=("$@")
+
+  local remote="/data/local/tmp/declaroid-$$-$RANDOM"
+  local out session f base size rc=0
+  adb -s "$DEVICE_SERIAL" shell "mkdir -p $remote && chmod 700 $remote" < /dev/null || return 1
+  for f in "${files[@]}"
+  do
+    if ! adb -s "$DEVICE_SERIAL" push "$f" "$remote/$(basename "$f")" > /dev/null 2>&1
+    then
+      log_error "Cannot push $(basename "$f") to the device"
+      adb -s "$DEVICE_SERIAL" shell "rm -rf $remote" < /dev/null
+      return 1
+    fi
+  done
+
+  out="$(adb -s "$DEVICE_SERIAL" shell pm install-create -r -i "$installer" "${pm_args[@]}" < /dev/null)"
+  session="$(sed -nE 's/.*\[([0-9]+)\].*/\1/p' <<< "$out" | head -n1)"
+  if [[ ! "$session" =~ ^[0-9]+$ ]]
+  then
+    log_error "Cannot create an install session: $out"
+    adb -s "$DEVICE_SERIAL" shell "rm -rf $remote" < /dev/null
+    return 1
+  fi
+
+  for f in "${files[@]}"
+  do
+    base="$(basename "$f")"
+    size="$(stat -L -c %s "$f")"
+    if ! adb -s "$DEVICE_SERIAL" shell pm install-write -S "$size" "$session" "$base" "$remote/$base" < /dev/null | grep -q Success
+    then
+      log_error "Cannot add $base to install session $session"
+      rc=1
+      break
+    fi
+  done
+
+  if [[ $rc -eq 0 ]]
+  then
+    out="$(adb -s "$DEVICE_SERIAL" shell pm install-commit "$session" < /dev/null)"
+    if [[ "$out" != *Success* ]]
+    then
+      log_error "Install session $session failed: $out"
+      rc=1
+    fi
+  else
+    adb -s "$DEVICE_SERIAL" shell pm install-abandon "$session" < /dev/null > /dev/null
+  fi
+  adb -s "$DEVICE_SERIAL" shell "rm -rf $remote" < /dev/null
+  return "$rc"
 }
 
 install_splits() {
@@ -1542,7 +1622,7 @@ install_gplay() {
     return 1
   fi
 
-  install_splits com.android.vending "$cache_dir"
+  install_splits "$(play_installer)" "$cache_dir"
 }
 
 # fdroidcl does its own `adb install` internally with no installer flag, so
@@ -2944,7 +3024,7 @@ install_app() {
       printf '  would install %s via %s\n' "$CURRENT_PKG" "$via"
     elif [[ -n "$bundled_dir" ]]
     then
-      if install_splits com.android.vending "$bundled_dir"
+      if install_splits "$(play_installer)" "$bundled_dir"
       then
         log_ok "$CURRENT_NAME ($CURRENT_PKG) installed from the bundle"
       else

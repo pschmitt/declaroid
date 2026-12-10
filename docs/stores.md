@@ -8,18 +8,22 @@ key says (which itself defaults to `gplay` if omitted entirely).
 ### `gplay` (default)
 
 Uses `gplaydl download <pkg> -o <cache-dir>` to fetch the base APK plus any
-split APKs, then `adb install-multiple`. gplaydl has a quirk where apps
+split APKs, then installs them. gplaydl has a quirk where apps
 without a real Play Asset Delivery pack still get a `-asset.apk` file that's
 byte-identical to the base APK -- declaroid detects and skips exact
 duplicate splits by checksum before installing, so this doesn't cause
 `INSTALL_FAILED_INVALID_APK: Split null was defined multiple times`.
 
-If an app has no splits left after deduping (just the base APK), it's
-installed with `adb install -i com.android.vending` instead of
-`install-multiple`, so a later `generate-config` run correctly recognizes it
-as `gplay` (see [Generating a config](commands.md#generating-a-config-from-an-existing-device)).
-This isn't done for split installs: `adb install-multiple -i ... ` was
-tested against a real device and reliably hangs rather than erroring.
+On a device with the Play Store, gplay apps are installed with the Play
+Store (`com.android.vending`) recorded as their installer, so Play keeps
+them updated and a later `generate-config` run recognizes them as `gplay`
+(see [Generating a config](commands.md#generating-a-config-from-an-existing-device)).
+A single APK goes through `adb install -i com.android.vending`; base plus
+splits go through an installer session on the device (`pm install-create
+-i com.android.vending`, `install-write`, `install-commit`, from a private
+directory under `/data/local/tmp`), because `adb install-multiple -i`
+hangs. On a device without the Play Store (no GApps) no installer is
+recorded and splits go through `adb install-multiple`.
 
 `declaroid lock` can pin a gplay app to a version code and the NAR hash of its
 download (arm64, base + splits + extras), and `lib.mkBundle` builds it as a

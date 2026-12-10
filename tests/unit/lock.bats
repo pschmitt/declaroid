@@ -157,8 +157,9 @@ setup() {
 }
 
 @test "install_app: a bundled gplay app (a directory) installs its splits" {
+  # Only the Play Store is installed (the app itself is not).
   # shellcheck disable=SC2329
-  is_installed() { return 1; }
+  is_installed() { [ "$2" = com.android.vending ] && [ ! -e "$BATS_TEST_TMPDIR/no-play" ]; }
   # shellcheck disable=SC2329
   install_splits() { printf '%s\n' "$*" > "$BATS_TEST_TMPDIR/installed"; }
   # shellcheck disable=SC2329
@@ -180,4 +181,43 @@ setup() {
   rm "$BATS_TEST_TMPDIR/installed"
   DRY_RUN=1 run install_app
   [[ "$output" == *"would install com.example.play via the bundle"* ]]
+
+  # A device without the Play Store: no installer attribution.
+  touch "$BATS_TEST_TMPDIR/no-play"
+  # shellcheck disable=SC2034 # read by play_installer
+  PLAY_INSTALLER_CACHE=()
+  install_app > /dev/null 2>&1
+  [ "$(cat "$BATS_TEST_TMPDIR/installed")" = " $BUNDLE_DIR/com.example.play" ]
+}
+
+@test "install_apk_files: splits with an installer go through a pm session" {
+  # A fake adb that logs every call and answers like pm.
+  # shellcheck disable=SC2329
+  adb() {
+    printf '%s\n' "$*" >> "$BATS_TEST_TMPDIR/adb"
+    case "$*" in
+      *"pm install-create"*) echo "Success: created install session [42]" ;;
+      *"pm install-write"*) echo "Success: streamed 3 bytes" ;;
+      *"pm install-commit"*) echo "Success" ;;
+    esac
+  }
+  # shellcheck disable=SC2329
+  effective_target_user() { echo 0; }
+  # shellcheck disable=SC2034
+  DEVICE_SERIAL=fake GRANT_PERMISSIONS=""
+  printf 'a' > "$BATS_TEST_TMPDIR/base.apk"
+  printf 'b' > "$BATS_TEST_TMPDIR/split.apk"
+
+  install_apk_files com.android.vending "$BATS_TEST_TMPDIR/base.apk" "$BATS_TEST_TMPDIR/split.apk" 2> /dev/null
+  grep -q 'pm install-create -r -i com.android.vending --user 0' "$BATS_TEST_TMPDIR/adb"
+  [ "$(grep -c 'pm install-write -S 1 42' "$BATS_TEST_TMPDIR/adb")" -eq 2 ]
+  grep -q 'pm install-commit 42' "$BATS_TEST_TMPDIR/adb"
+  [ "$(grep -c install-multiple "$BATS_TEST_TMPDIR/adb")" -eq 0 ]
+  # the pushed files are removed again
+  grep -q 'shell rm -rf /data/local/tmp/declaroid-' "$BATS_TEST_TMPDIR/adb"
+
+  # Without an installer: install-multiple as before.
+  : > "$BATS_TEST_TMPDIR/adb"
+  install_apk_files "" "$BATS_TEST_TMPDIR/base.apk" "$BATS_TEST_TMPDIR/split.apk" 2> /dev/null
+  grep -q 'install-multiple -r --user 0' "$BATS_TEST_TMPDIR/adb"
 }
