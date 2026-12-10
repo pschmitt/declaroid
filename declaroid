@@ -2623,10 +2623,30 @@ GPLAY_LOCK_ARCH=arm64
 # Prints the version code Google Play currently serves for $1, from the
 # last parenthesized number of `gplaydl info`'s "Version" row
 # ("10.0 (1037890124) (85124331)").
+# Google Play throttles a burst of requests (a whole config's lock): a
+# failed info or download is retried, waiting a little longer each time.
+GPLAY_LOCK_TRIES="${GPLAY_LOCK_TRIES:-4}"
+
 gplay_current_version_code() {
-  local pkg="$1" out
-  out="$(COLUMNS=1000 NO_COLOR=1 gplaydl info "$pkg" 2>/dev/null)" || return 1
-  sed -nE '/Version/ s/.*\(([0-9]+)\)[^()]*$/\1/p' <<< "$out" | head -n1
+  local pkg="$1" out vc try
+  for (( try = 1; try <= GPLAY_LOCK_TRIES; try++ ))
+  do
+    if out="$(COLUMNS=1000 NO_COLOR=1 gplaydl info "$pkg" 2>/dev/null)"
+    then
+      vc="$(sed -nE '/Version/ s/.*\(([0-9]+)\)[^()]*$/\1/p' <<< "$out" | head -n1)"
+      if [[ "$vc" =~ ^[0-9]+$ ]]
+      then
+        printf '%s\n' "$vc"
+        return 0
+      fi
+    fi
+    if (( try < GPLAY_LOCK_TRIES ))
+    then
+      log_warn "  Google Play did not answer for $pkg (try $try/$GPLAY_LOCK_TRIES), retrying in $(( try * 15 ))s"
+      sleep "$(( try * 15 ))"
+    fi
+  done
+  return 1
 }
 
 # Downloads version code $2 of $1 the way `apply` does (base + splits +
@@ -2634,17 +2654,47 @@ gplay_current_version_code() {
 # and prints its SRI NAR hash (`nix hash path`), which is what the
 # fixed-output derivation in nix/bundle.nix must produce.
 gplay_nar_hash() {
-  local pkg="$1" version_code="$2" tmp hash
+  local pkg="$1" version_code="$2" parent tmp hash
   mkdir -p "$CACHE_ROOT"
-  tmp="$(mktemp -d "$CACHE_ROOT/lock.XXXXXX")" || return 1
-  if ! gplaydl download "$pkg" -o "$tmp" -a "$GPLAY_LOCK_ARCH" -v "$version_code" >&2
+  parent="$(mktemp -d "$CACHE_ROOT/lock.XXXXXX")" || return 1
+  # Named like the fixed-output derivation in nix/bundle.nix, so adding it
+  # to the store below gives exactly that derivation's output path.
+  tmp="$parent/$pkg-$version_code"
+  mkdir "$tmp"
+  local try ok=""
+  for (( try = 1; try <= GPLAY_LOCK_TRIES; try++ ))
+  do
+    log_step "  downloading $pkg $version_code ($GPLAY_LOCK_ARCH)"
+    if gplaydl download "$pkg" -o "$tmp" -a "$GPLAY_LOCK_ARCH" -v "$version_code" >&2
+    then
+      ok=1
+      break
+    fi
+    find "$tmp" -mindepth 1 -delete
+    if (( try < GPLAY_LOCK_TRIES ))
+    then
+      log_warn "  Download of $pkg $version_code failed (try $try/$GPLAY_LOCK_TRIES), retrying in $(( try * 15 ))s"
+      sleep "$(( try * 15 ))"
+    fi
+  done
+  if [[ -z "$ok" ]]
   then
-    rm -rf "$tmp"
+    rm -rf "$parent"
     log_error "Failed to download $pkg ($version_code)"
     return 1
   fi
-  hash="$(nix --extra-experimental-features nix-command hash path "$tmp")" || { rm -rf "$tmp"; return 1; }
-  rm -rf "$tmp"
+  hash="$(nix --extra-experimental-features nix-command hash path "$tmp")" || { rm -rf "$parent"; return 1; }
+  # The download is the bundle's output for this app: keep it in the store,
+  # so building the bundle here (and pushing it to a cache) needs no second
+  # download from Play. Best effort: the hash is what the lock needs.
+  local stored
+  if stored="$(nix-store --add-fixed --recursive sha256 "$tmp" 2>/dev/null)"
+  then
+    log_step "  stored as $stored"
+  else
+    log_warn "  could not add the download to the Nix store, only its hash is kept"
+  fi
+  rm -rf "$parent"
   printf '%s\n' "$hash"
 }
 
@@ -2673,9 +2723,22 @@ lock_entry() {
       prev_vc="$(jq -r --arg p "$CURRENT_PKG" '.[$p].versionCode // empty' <<< "$prev_json")"
       prev_arch="$(jq -r --arg p "$CURRENT_PKG" '.[$p].arch // empty' <<< "$prev_json")"
       hash="$(jq -r --arg p "$CURRENT_PKG" '.[$p].hash // empty' <<< "$prev_json")"
-      if [[ "$prev_vc" != "$version_code" || "$prev_arch" != "$GPLAY_LOCK_ARCH" || -z "$hash" ]]
+      if [[ "$prev_vc" == "$version_code" && "$prev_arch" == "$GPLAY_LOCK_ARCH" && -n "$hash" ]]
       then
-        hash="$(gplay_nar_hash "$CURRENT_PKG" "$version_code")" || return 1
+        log_skip "  version $version_code: unchanged since the last lock"
+      else
+        # The hash depends only on package, version code and arch: cached,
+        # so an app shared by several device configs is downloaded once.
+        local hash_cache="$CACHE_ROOT/$CURRENT_PKG/.lock-hash-$version_code-$GPLAY_LOCK_ARCH"
+        hash="$(cat "$hash_cache" 2>/dev/null || true)"
+        if [[ "$hash" =~ ^sha256- ]]
+        then
+          log_skip "  version $version_code: hash cached from an earlier lock"
+        else
+          hash="$(gplay_nar_hash "$CURRENT_PKG" "$version_code")" || return 1
+          mkdir -p "$(dirname "$hash_cache")"
+          printf '%s\n' "$hash" > "$hash_cache"
+        fi
       fi
       if [[ ! "$hash" =~ ^sha256- ]]
       then
@@ -2808,18 +2871,21 @@ cmd_lock() {
 
   local -a rows
   mapfile -t rows < <(app_rows "$config")
-  local apps='{}' row entry rc failures=0 locked=0
+  local apps='{}' row entry rc failures=0 locked=0 index=0
   local -A LOCK_INDEX_UPDATED=()
   local CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED
   for row in "${rows[@]}"
   do
     IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED <<< "$row"
+    index=$((index + 1))
     [[ -z "$CURRENT_PKG" || "$CURRENT_STATE_INSTALLED" == false ]] && continue
 
+    log_step "[$index/${#rows[@]}] $CURRENT_NAME ($CURRENT_PKG) [${CURRENT_STORE:-gplay}]"
     rc=0
     entry="$(lock_entry)" || rc=$?
     if [[ $rc -eq 3 ]]
     then
+      log_skip "  not locked: ${CURRENT_STORE:-gplay} apps cannot be fetched by Nix"
       continue
     elif [[ $rc -ne 0 ]]
     then

@@ -6,6 +6,9 @@ load_declaroid() {
   local script="${DECLAROID_SCRIPT:-$BATS_TEST_DIRNAME/../../declaroid}"
   # shellcheck disable=SC1090
   source "$script"
+  # Never the real ~/.cache/declaroid: tests write download/lock caches.
+  # shellcheck disable=SC2034 # read by the sourced script
+  CACHE_ROOT="$BATS_TEST_TMPDIR/cache"
 }
 
 fixture() {
