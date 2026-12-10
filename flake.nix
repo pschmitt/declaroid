@@ -76,6 +76,8 @@
                 touch "$out"
               '';
 
+          hm-module = import ./tests/nix/hm-module.nix { inherit self pkgs; };
+
           actionlint = pkgs.runCommand "declaroid-actionlint" { nativeBuildInputs = [ pkgs.actionlint ]; } ''
             actionlint ${./.github/workflows}/*.yml
             touch "$out"

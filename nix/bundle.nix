@@ -13,6 +13,9 @@
   # bundle; for an app in more than one, the last lock file wins.
   lockFile ? null,
   lockFiles ? [ lockFile ],
+  # Extra APKs by package id ({ "org.example.app" = <derivation or path>; }),
+  # e.g. built by Nix; they win over a lock file's entry for the same app.
+  apks ? { },
   name ? "declaroid-bundle",
 }:
 let
@@ -28,11 +31,19 @@ let
   apps = lib.foldl' (acc: file: acc // readLock file) { } (lib.filter (f: f != null) lockFiles);
 in
 linkFarm name (
-  lib.mapAttrsToList (pkg: app: {
-    name = "${pkg}.apk";
-    path = fetchurl {
+  lib.mapAttrsToList
+    (pkg: path: {
       name = "${pkg}.apk";
-      inherit (app) url sha256;
-    };
-  }) apps
+      inherit path;
+    })
+    (
+      lib.mapAttrs (
+        pkg: app:
+        fetchurl {
+          name = "${pkg}.apk";
+          inherit (app) url sha256;
+        }
+      ) apps
+      // apks
+    )
 )

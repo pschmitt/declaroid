@@ -48,7 +48,8 @@ is not declared.
 nix run github:pschmitt/declaroid -- --help
 ```
 
-The flake also provides a Home Manager module (`programs.declaroid`).
+The flake also provides a Home Manager module (`programs.declaroid`),
+which can declare the device configs themselves in Nix.
 Without Nix, put the script on `PATH` with its dependencies. See
 [Install](docs/install.md).
 
@@ -80,7 +81,7 @@ declaroid apply                   # show the plan, confirm, install
 
 | Topic | |
 |---|---|
-| [Install](docs/install.md) | Nix flake, Home Manager module, manual install, shell completion |
+| [Install](docs/install.md) | Nix flake, Home Manager module, devices declared in Nix, manual install, shell completion |
 | [Commands](docs/commands.md) | Commands, options, generating a config, plans, `--enforce` |
 | [Configuration](docs/config.md) | Config resolution, `imports:`, `configs:`, device matching, users, permissions, `state:`, `if:` |
 | [Stores](docs/stores.md) | Google Play, F-Droid, IzzyOnDroid, GitHub, URL, local files, caching |

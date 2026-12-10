@@ -55,6 +55,44 @@ path -- which `apply --enforce` can then read as "nothing is configured"
 and offer to uninstall everything. Managing the path itself makes it
 correct everywhere, with no session-variable sourcing involved.
 
+### Declaring devices in Nix
+
+Instead of `configPath`, `devices` declares the configs in Nix, one
+attribute per device. Each takes every top-level config key (`device`,
+`store`, `enforce`, `root`, `xposed`, `obtainium`, ...) and `apps`, whose
+entries take every app key:
+
+```nix
+programs.declaroid = {
+  enable = true;
+  devices.phone = {
+    device = "redfin";
+    store = "gplay";
+    apps = [
+      { name = "Google Maps"; pkg = "com.google.android.apps.maps"; }
+      { name = "Aurora Store"; pkg = "com.aurora.store"; store = "fdroid"; }
+      {
+        name = "My app";
+        pkg = "org.example.app";
+        store = "github";
+        repo = "example/app";
+        # optional: an APK from Nix, installed from the bundle
+        apk = pkgs.fetchurl { url = "https://example.org/app.apk"; hash = "sha256-..."; };
+      }
+    ];
+    # optional: the APKs of a `declaroid lock` file
+    # lockFile = ./phone.lock.json;
+  };
+};
+```
+
+The module writes the device configs and a meta config over them to
+`~/.config/declaroid/apps.yaml`, so `declaroid apply` applies every
+device. Every `apk` and `lockFile` goes into the default `bundle` (see
+[Nix bundles](nix-bundles.md)); an app without one installs from its
+`store:`. Composition is plain Nix (`let` bindings, `++`, `lib.optionals`)
+instead of `imports:`.
+
 ## Manually
 
 `declaroid` is a single bash script with no build step. Its runtime
