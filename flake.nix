@@ -29,10 +29,11 @@
         let
           pkgs = import nixpkgs { inherit system; };
           gplaydl = pkgs.python3Packages.callPackage ./pkgs/gplaydl { };
-          declaroid = pkgs.callPackage ./pkgs/declaroid { inherit gplaydl; };
+          gplay-cli = pkgs.callPackage ./pkgs/gplay-cli { };
+          declaroid = pkgs.callPackage ./pkgs/declaroid { inherit gplaydl gplay-cli; };
         in
         {
-          inherit gplaydl declaroid;
+          inherit gplaydl gplay-cli declaroid;
           default = declaroid;
         }
       );
@@ -51,7 +52,7 @@
       lib.mkBundle =
         pkgs:
         pkgs.callPackage ./nix/bundle.nix {
-          gplaydl = self.packages.${pkgs.stdenv.hostPlatform.system}.gplaydl;
+          inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) gplaydl gplay-cli;
         };
 
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);

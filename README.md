@@ -20,7 +20,7 @@ is not declared.
 
 ## Features
 
-- **Six app sources**: Google Play (gplaydl, anonymous), F-Droid and
+- **Six app sources**: Google Play (gplaydl or gplay-cli, anonymous or with an account), F-Droid and
   IzzyOnDroid (fdroidcl), GitHub release assets, direct URLs and local APK
   files. See [Stores](docs/stores.md).
 - **Plan before change**: `apply` shows what it will install and asks;

@@ -31,6 +31,50 @@ fixed-output derivation, so Nix fetches it once and caches it (see
 [Nix bundles](nix-bundles.md)). `apply` then installs the bundled directory
 through the same split-install path instead of downloading.
 
+#### Backends: `gplaydl` and `gplay-cli`
+
+Play apps are downloaded with [gplaydl](https://github.com/rehmatworks/gplaydl)
+by default. [gplay-cli](https://github.com/vichhka-git/gplay-cli) (Rust,
+packaged in the flake as `packages.<system>.gplay-cli`, on `declaroid`'s
+PATH) is an alternative, selected by the top-level config key
+`gplay_backend: gplay-cli` or the environment variable
+`DECLAROID_GPLAY_BACKEND=gplaydl|gplay-cli`; the variable wins. It applies to
+`apply`, `lock` and `download` (`search` and `add` always use gplaydl).
+`gplay_backend:` cascades in from `imports:` like `store:` does.
+
+Both default to Aurora's shared anonymous token dispenser, whose accounts
+Google Play throttles: a `lock` over many apps fails intermittently. gplay-cli
+can sign in with a dedicated Google account instead. Run
+`gplay-cli auth login --email you@example.org --token oauth2_4/...` once
+(as a user, which writes `~/.config/gplay-cli/session.json`) and point
+declaroid at that file:
+
+```console
+$ export DECLAROID_GPLAY_BACKEND=gplay-cli
+$ export DECLAROID_GPLAY_CLI_SESSION=/path/to/session.json
+$ declaroid lock -c android/mp4.yaml
+```
+
+declaroid copies the file into a private temporary `HOME` for each gplay-cli
+call (mode 0700, removed afterwards) and never passes or prints the token, so
+your own gplay-cli session is untouched. gplay-cli ignores a session older
+than 12 hours and then silently uses an anonymous one; declaroid resets the
+copy's timestamp to avoid that. Without
+`DECLAROID_GPLAY_CLI_SESSION`, gplay-cli runs anonymously with its own cached
+session. The fixed-output derivations of [Nix bundles](nix-bundles.md) are
+always anonymous: they are only built when no binary cache has the app, so
+push a locked bundle to a cache.
+
+The files gplay-cli writes differ from gplaydl's: it puts a split app in a
+`<pkg>_<version>/` folder (plus an `.apks` bundle, which declaroid turns off
+with `--no-bundle`) and a single APK next to it. declaroid moves the `.apk`
+files into the app's directory (`<pkg>_<versioncode>_base.apk` and its
+splits, or `<pkg>.apk`), so install works as with gplaydl. The different
+names mean a different NAR hash: the lock entry records
+`"backend": "gplay-cli"` (no field means gplaydl). gplay-cli has no
+architecture option (it presents a fixed device profile) and finds the
+current version code from `gplay-cli info`.
+
 ### `fdroid`
 
 Uses `fdroidcl install <pkg>` against the target device (via `$ANDROID_SERIAL`,

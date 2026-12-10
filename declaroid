@@ -245,6 +245,11 @@ ${C_BOLD}Options:${C_RESET}
 ${C_BOLD}Config resolution order:${C_RESET} --config, \$DECLAROID_CONFIG,
 ${XDG_CONFIG_HOME:-\$HOME/.config}/declaroid/apps.yaml
 
+${C_BOLD}Google Play backend:${C_RESET} gplaydl (default) or gplay-cli, from
+\$DECLAROID_GPLAY_BACKEND, else the config's gplay_backend:. With gplay-cli,
+\$DECLAROID_GPLAY_CLI_SESSION=<session.json> (from \`gplay-cli auth login\`)
+downloads with that Google account instead of an anonymous session.
+
 ${C_BOLD}Device resolution order:${C_RESET} --device, \$TARGET_DEVICE, .device in the config.
 The value is matched as a case-insensitive substring against each connected
 device's serial, USB path, product, model, and codename (e.g. "redfin",
@@ -304,7 +309,7 @@ ${C_BOLD}Config schema:${C_RESET}
                                                # own apps: entry override one pulled in from an
                                                # import, e.g. its own state: {installed: false}).
                                                # enforce:/grant_permissions:/store:/
-                                               # obtainium_auto_track: cascade in
+                                               # obtainium_auto_track:/gplay_backend: cascade in
                                                # from imports differently (override, not
                                                # concatenation): this file's own value wins if
                                                # set at all, else the last import that sets it
@@ -318,6 +323,10 @@ ${C_BOLD}Config schema:${C_RESET}
   device: <adb serial or substring query>   # optional, see device resolution above
   store: gplay|fdroid|izzyondroid|github|local|url  # optional top-level default, defaults to gplay
   profile: <name>|<user id>|all|current       # optional top-level default (apply only)
+  gplay_backend: gplaydl|gplay-cli            # optional, default gplaydl (apply/lock/download);
+                                               # \$DECLAROID_GPLAY_BACKEND wins. gplay-cli signs in
+                                               # with a Google account when
+                                               # \$DECLAROID_GPLAY_CLI_SESSION names its session.json
   adb:                                        # optional
     start_cmd: <shell command>                 # optional; run (via \`bash -c\`) to bring up the
                                                  # adb connection when device resolution fails,
@@ -1432,7 +1441,7 @@ fetch_app() {
       exit 0
     fi
 
-    if ! gplaydl download "$CURRENT_PKG" -o "$cache_dir" >&2
+    if ! gplay_download "$CURRENT_PKG" "$cache_dir"
     then
       log_error "Failed to download $CURRENT_PKG"
       exit 1
@@ -2696,29 +2705,172 @@ sha256_of_url() {
   rm -f "$tmp"
 }
 
-# Architecture gplaydl downloads for (its own default); recorded in the
-# lock so a later change of the default shows up as a different entry.
+# Google Play backends: `gplaydl` (the default) or `gplay-cli`, selected by
+# $DECLAROID_GPLAY_BACKEND, else the config's top-level `gplay_backend:`
+# (see set_gplay_backend). Every Play call goes through gplay_download and
+# gplay_info_version_code below, which dispatch on gplay_backend.
+GPLAY_BACKEND="${DECLAROID_GPLAY_BACKEND:-}"
+
+gplay_backend() {
+  printf '%s\n' "${GPLAY_BACKEND:-gplaydl}"
+}
+
+# Sets GPLAY_BACKEND from the environment, else from $1's `gplay_backend:`
+# (a resolved config; optional), else gplaydl. Returns 2 for an unknown
+# backend.
+set_gplay_backend() {
+  local config="${1:-}" value="${DECLAROID_GPLAY_BACKEND:-}"
+  if [[ -z "$value" && -n "$config" && -f "$config" ]]
+  then
+    value="$(yq -r '.gplay_backend // ""' "$config")"
+  fi
+  case "${value:-gplaydl}" in
+    gplaydl|gplay-cli)
+      GPLAY_BACKEND="${value:-gplaydl}"
+      ;;
+    *)
+      log_error "Invalid Google Play backend: $value (expected gplaydl or gplay-cli)"
+      return 2
+      ;;
+  esac
+}
+
+check_gplay_deps() {
+  check_deps "$(gplay_backend)"
+}
+
+# Runs gplay-cli. With $DECLAROID_GPLAY_CLI_SESSION set to a session.json
+# (from `gplay-cli auth login`), runs it with a private temporary HOME
+# holding a copy of that file, so the caller's own session is never touched
+# and the credentials are never passed as arguments or logged. gplay-cli
+# ignores a cached session older than 12 hours (and silently falls back to
+# an anonymous one), so the copy's created_at is set to now. Without the
+# variable gplay-cli runs as it is configured (anonymous by default).
+gplay_cli_run() {
+  local session="${DECLAROID_GPLAY_CLI_SESSION:-}" home rc=0
+  if [[ -z "$session" ]]
+  then
+    NO_COLOR=1 gplay-cli "$@"
+    return
+  fi
+  if [[ ! -r "$session" ]]
+  then
+    log_error "Cannot read \$DECLAROID_GPLAY_CLI_SESSION: $session"
+    return 1
+  fi
+  home="$(mktemp -d)" || return 1
+  mkdir -p "$home/.config/gplay-cli"
+  if ! jq '.created_at = (now | floor)' "$session" > "$home/.config/gplay-cli/session.json" 2>/dev/null
+  then
+    rm -rf "$home"
+    log_error "\$DECLAROID_GPLAY_CLI_SESSION is not a valid gplay-cli session file"
+    return 1
+  fi
+  if [[ "$(jq -r '.is_custom' "$home/.config/gplay-cli/session.json")" != true ]]
+  then
+    log_warn "\$DECLAROID_GPLAY_CLI_SESSION is not a Google account session (gplay-cli auth login), it is anonymous"
+  fi
+  HOME="$home" NO_COLOR=1 gplay-cli "$@" || rc=$?
+  rm -rf "$home"
+  return "$rc"
+}
+
+# Downloads $1 (latest, or version code $3) into the existing directory $2
+# with gplay-cli, leaving only plain .apk files there, like gplaydl does:
+# base + splits (their own names), or a single APK named <pkg>.apk. gplay-cli
+# writes a split app into a <pkg>_<version>/ folder (plus an .apks bundle
+# unless --no-bundle) and a single APK as <pkg>_<version>.apk next to it.
+# Sourced by nix/bundle.nix for the fixed-output derivation, so this must
+# stay self-contained (gplay_cli_run and the log helpers only).
+gplay_cli_download() {
+  local pkg="$1" dir="$2" version_code="${3:-}" scratch f moved=0
+  local -a vargs=()
+  [[ -z "$version_code" ]] || vargs=("$version_code")
+  scratch="$(mktemp -d "$dir/.gplay-cli.XXXXXX")" || return 1
+  if ! gplay_cli_run download "$pkg" "${vargs[@]}" -o "$scratch" --no-bundle >&2
+  then
+    rm -rf "$scratch"
+    return 1
+  fi
+  # Files of an older version code have other names and would be installed
+  # together with the new ones.
+  find "$dir" -maxdepth 1 -type f -name '*.apk' -delete
+  for f in "$scratch"/*/*.apk
+  do
+    [[ -e "$f" ]] || continue
+    mv -f -- "$f" "$dir/"
+    moved=1
+  done
+  for f in "$scratch"/*.apk
+  do
+    [[ -e "$f" ]] || continue
+    mv -f -- "$f" "$dir/$pkg.apk"
+    moved=1
+  done
+  rm -rf "$scratch"
+  if [[ $moved -eq 0 ]]
+  then
+    log_error "gplay-cli produced no APK files for $pkg"
+    return 1
+  fi
+}
+
+# Downloads $1 into the directory $2 (version code $3 and architecture $4
+# if given; gplay-cli has no architecture flag and always uses its own
+# device profile). Progress goes to stderr.
+gplay_download() {
+  local pkg="$1" dir="$2" version_code="${3:-}" arch="${4:-}"
+  case "$(gplay_backend)" in
+    gplay-cli)
+      gplay_cli_download "$pkg" "$dir" "$version_code"
+      ;;
+    *)
+      local -a args=(download "$pkg" -o "$dir")
+      [[ -z "$arch" ]] || args+=(-a "$arch")
+      [[ -z "$version_code" ]] || args+=(-v "$version_code")
+      gplaydl "${args[@]}" >&2
+      ;;
+  esac
+}
+
+# Prints the version code in the text `info` of the backend printed for
+# $1, nothing if there is none.
+gplay_info_version_code() {
+  local pkg="$1" out
+  case "$(gplay_backend)" in
+    gplay-cli)
+      # "Latest Version: 10.0 (versionCode: 85124331)"
+      out="$(gplay_cli_run info "$pkg" 2>/dev/null)" || return 1
+      sed -nE 's/\x1b\[[0-9;]*m//g; s/.*versionCode: ([0-9]+)\).*/\1/p' <<< "$out" | head -n1
+      ;;
+    *)
+      # The last parenthesized number of the "Version" row
+      # ("10.0 (1037890124) (85124331)").
+      out="$(COLUMNS=1000 NO_COLOR=1 gplaydl info "$pkg" 2>/dev/null)" || return 1
+      sed -nE '/Version/ s/.*\(([0-9]+)\)[^()]*$/\1/p' <<< "$out" | head -n1
+      ;;
+  esac
+}
+
+# Architecture the Play apps are downloaded for (gplaydl's default);
+# recorded in the lock so a later change of the default shows up as a
+# different entry.
 GPLAY_LOCK_ARCH=arm64
 
-# Prints the version code Google Play currently serves for $1, from the
-# last parenthesized number of `gplaydl info`'s "Version" row
-# ("10.0 (1037890124) (85124331)").
+# Prints the version code Google Play currently serves for $1.
 # Google Play throttles a burst of requests (a whole config's lock): a
 # failed info or download is retried, waiting a little longer each time.
 GPLAY_LOCK_TRIES="${GPLAY_LOCK_TRIES:-4}"
 
 gplay_current_version_code() {
-  local pkg="$1" out vc try
+  local pkg="$1" vc try
   for (( try = 1; try <= GPLAY_LOCK_TRIES; try++ ))
   do
-    if out="$(COLUMNS=1000 NO_COLOR=1 gplaydl info "$pkg" 2>/dev/null)"
+    vc="$(gplay_info_version_code "$pkg" || true)"
+    if [[ "$vc" =~ ^[0-9]+$ ]]
     then
-      vc="$(sed -nE '/Version/ s/.*\(([0-9]+)\)[^()]*$/\1/p' <<< "$out" | head -n1)"
-      if [[ "$vc" =~ ^[0-9]+$ ]]
-      then
-        printf '%s\n' "$vc"
-        return 0
-      fi
+      printf '%s\n' "$vc"
+      return 0
     fi
     if (( try < GPLAY_LOCK_TRIES ))
     then
@@ -2730,7 +2882,7 @@ gplay_current_version_code() {
 }
 
 # Downloads version code $2 of $1 the way `apply` does (base + splits +
-# extras, $GPLAY_LOCK_ARCH) into a temporary directory under $CACHE_ROOT
+# extras, $GPLAY_LOCK_ARCH, with the selected backend) into a temporary directory under $CACHE_ROOT
 # and prints its SRI NAR hash (`nix hash path`), which is what the
 # fixed-output derivation in nix/bundle.nix must produce.
 gplay_nar_hash() {
@@ -2745,7 +2897,7 @@ gplay_nar_hash() {
   for (( try = 1; try <= GPLAY_LOCK_TRIES; try++ ))
   do
     log_step "  downloading $pkg $version_code ($GPLAY_LOCK_ARCH)"
-    if gplaydl download "$pkg" -o "$tmp" -a "$GPLAY_LOCK_ARCH" -v "$version_code" >&2
+    if gplay_download "$pkg" "$tmp" "$version_code" "$GPLAY_LOCK_ARCH"
     then
       ok=1
       break
@@ -2779,8 +2931,8 @@ gplay_nar_hash() {
 }
 
 # Prints the lock entry (one JSON object) of the CURRENT_* app: store, url,
-# sha256 and optionally version; for gplay store, versionCode, arch and
-# the SRI NAR hash of the download directory instead. Returns 3 for stores
+# sha256 and optionally version; for gplay store, versionCode, arch, the
+# SRI NAR hash of the download directory and, unless gplaydl, the backend. Returns 3 for stores
 # that are not locked: local already names a file. F-Droid/IzzyOnDroid
 # entries come from fdroidcl's own download: its file name is the repo's
 # apkName, so the URL is the repo's plus that name. A gplay app whose
@@ -2791,7 +2943,8 @@ lock_entry() {
 
   case "$CURRENT_STORE" in
     gplay)
-      local version_code prev_vc prev_arch hash
+      local version_code prev_vc prev_arch prev_backend hash backend
+      backend="$(gplay_backend)"
       version_code="$(gplay_current_version_code "$CURRENT_PKG")"
       if [[ ! "$version_code" =~ ^[0-9]+$ ]]
       then
@@ -2802,14 +2955,18 @@ lock_entry() {
       [[ -n "$prev_json" ]] || prev_json='{}'
       prev_vc="$(jq -r --arg p "$CURRENT_PKG" '.[$p].versionCode // empty' <<< "$prev_json")"
       prev_arch="$(jq -r --arg p "$CURRENT_PKG" '.[$p].arch // empty' <<< "$prev_json")"
+      # An entry without a backend was made by gplaydl; the hash differs
+      # between backends (file names), so another backend re-downloads.
+      prev_backend="$(jq -r --arg p "$CURRENT_PKG" '.[$p].backend // "gplaydl"' <<< "$prev_json")"
       hash="$(jq -r --arg p "$CURRENT_PKG" '.[$p].hash // empty' <<< "$prev_json")"
-      if [[ "$prev_vc" == "$version_code" && "$prev_arch" == "$GPLAY_LOCK_ARCH" && -n "$hash" ]]
+      if [[ "$prev_vc" == "$version_code" && "$prev_arch" == "$GPLAY_LOCK_ARCH" && "$prev_backend" == "$backend" && -n "$hash" ]]
       then
         log_skip "  version $version_code: unchanged since the last lock"
       else
         # The hash depends only on package, version code and arch: cached,
         # so an app shared by several device configs is downloaded once.
         local hash_cache="$CACHE_ROOT/$CURRENT_PKG/.lock-hash-$version_code-$GPLAY_LOCK_ARCH"
+        [[ "$backend" == gplaydl ]] || hash_cache="$CACHE_ROOT/$CURRENT_PKG/.lock-hash-$backend-$version_code-$GPLAY_LOCK_ARCH"
         hash="$(cat "$hash_cache" 2>/dev/null || true)"
         if [[ "$hash" =~ ^sha256- ]]
         then
@@ -2825,8 +2982,9 @@ lock_entry() {
         log_error "$CURRENT_PKG: no usable hash for the download"
         return 1
       fi
-      jq -cn --argjson vc "$version_code" --arg arch "$GPLAY_LOCK_ARCH" --arg hash "$hash" \
-        '{store: "gplay", versionCode: $vc, arch: $arch, hash: $hash}'
+      # "backend" is only recorded for a non-default one (see nix/bundle.nix).
+      jq -cn --argjson vc "$version_code" --arg arch "$GPLAY_LOCK_ARCH" --arg hash "$hash" --arg backend "$backend" \
+        '{store: "gplay", versionCode: $vc, arch: $arch, hash: $hash} + (if $backend == "gplaydl" then {} else {backend: $backend} end)'
       return 0
       ;;
     github)
@@ -2943,6 +3101,12 @@ cmd_lock() {
   fi
   config="$RESOLVED_CONFIG_RESULT"
   [[ -n "$output" ]] || output="$(lock_file_for "$source_config")"
+
+  set_gplay_backend "$config" || return 2
+  if config_stores "$config" | grep -qx gplay
+  then
+    check_gplay_deps
+  fi
 
   local previous='{}'
   [[ -f "$output" ]] && previous="$(jq -c '.apps // {}' "$output")"
@@ -3178,7 +3342,7 @@ collect_imports() {
 # first, so a device-specific file's own list conceptually reads as "on
 # top of the shared ones", though this is pure concatenation, not an
 # override/dedup by pkg/id) into a throwaway temp copy, and prints *that*
-# path instead. `enforce`/`grant_permissions`/`store`/`obtainium_auto_track`
+# path instead. `enforce`/`grant_permissions`/`store`/`obtainium_auto_track`/`gplay_backend`
 # additionally cascade in from imports as scalar overrides (config's own
 # value wins if set at all, else the last import that sets it) -- see the
 # scalar_key loop below. Every other top-level key (device/adb/root/profile)
@@ -3286,7 +3450,7 @@ resolve_config() {
   # input text" -- yq's expression language, unlike YAML itself, has no
   # bare-unquoted-string literal syntax).
   local scalar_key has_own has_import has_meta chosen_file imp_val_file imp
-  for scalar_key in enforce grant_permissions store obtainium_auto_track
+  for scalar_key in enforce grant_permissions store obtainium_auto_track gplay_backend
   do
     has_own="$(yq -r "has(\"$scalar_key\")" "$config")"
     [[ "$has_own" == true ]] && continue
@@ -4040,7 +4204,8 @@ cmd_apply() {
 
   if printf '%s\n' "${stores[@]}" | grep -qx gplay
   then
-    check_deps gplaydl
+    set_gplay_backend "$config" || return 2
+    check_gplay_deps
   fi
 
   if printf '%s\n' "${stores[@]}" | grep -qx fdroid
@@ -5638,7 +5803,10 @@ cmd_download() {
 
   if [[ "$store" == gplay || "$store" == any ]]
   then
+    # The search runs through gplaydl; only the download follows the backend.
     check_deps gplaydl
+    set_gplay_backend || return 2
+    check_gplay_deps
   fi
 
   if [[ "$store" == fdroid || "$store" == izzyondroid || "$store" == any ]]

@@ -47,7 +47,7 @@ instead of producing two contradictory rows for the same app. An import can
 itself have its own `imports:` (resolved recursively), and a cycle is
 detected and rejected rather than hanging.
 
-`enforce:`/`grant_permissions:`/`store:` cascade in differently -- as a
+`enforce:`/`grant_permissions:`/`store:`/`gplay_backend:` cascade in differently -- as a
 scalar override, not a concatenation: the importing file's own value wins
 if it sets the key at all, otherwise the last import in the list that
 sets it does. This is what lets a shared `imports/base.yaml` carry a
@@ -124,7 +124,7 @@ fdroid`/`store: izzyondroid` apps, only the first one triggers `fdroidcl
 update`/the IzzyOnDroid equivalent; the rest reuse that same refresh.
 
 A meta-config *is* allowed to set `enforce:`/`grant_permissions:`/
-`store:`/`obtainium_auto_track:` itself -- the same four scalars
+`store:`/`obtainium_auto_track:`/`gplay_backend:` itself -- the same five scalars
 `imports:` already cascades (see above) -- as a fleet-wide default every
 listed config inherits unless it (or one of its own `imports:`) sets that
 key itself:

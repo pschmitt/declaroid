@@ -15,6 +15,7 @@
   util-linux,
   aapt,
   gplaydl,
+  gplay-cli,
   fdroidcl,
   fzf,
 }:
@@ -53,6 +54,7 @@ stdenvNoCC.mkDerivation {
           util-linux
           aapt
           gplaydl
+          gplay-cli
           fdroidcl
           fzf
         ]

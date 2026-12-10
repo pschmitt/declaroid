@@ -1,8 +1,8 @@
 # Development
 
 The whole tool is the `declaroid` bash script at the repo root, plus a Nix
-flake that packages it and its dependencies (`gplaydl` isn't in nixpkgs, so
-it's vendored here at `pkgs/gplaydl`; `fdroidcl` and everything else are
+flake that packages it and its dependencies (`gplaydl` and `gplay-cli` are vendored at
+`pkgs/gplaydl` and `pkgs/gplay-cli`; `fdroidcl` and everything else are
 pulled straight from nixpkgs).
 
 ```console

@@ -31,6 +31,12 @@ setup() {
   # shellcheck disable=SC2329
   gplay_nar_hash() { printf '%s %s\n' "$1" "$2" >> "$BATS_TEST_TMPDIR/hashed"; printf 'sha256-%s=\n' "$(printf 'e%.0s' {1..43})"; }
 
+  # The backend binary check of cmd_lock (command -v finds functions).
+  # shellcheck disable=SC2329
+  gplaydl() { :; }
+  # shellcheck disable=SC2329
+  gplay-cli() { :; }
+
   CONFIG="$BATS_TEST_TMPDIR/devices/phone.yaml"
   mkdir -p "$(dirname "$CONFIG")"
   cp "$(fixture lock.yaml)" "$CONFIG"
@@ -220,4 +226,35 @@ setup() {
   : > "$BATS_TEST_TMPDIR/adb"
   install_apk_files "" "$BATS_TEST_TMPDIR/base.apk" "$BATS_TEST_TMPDIR/split.apk" 2> /dev/null
   grep -q 'install-multiple -r --user 0' "$BATS_TEST_TMPDIR/adb"
+}
+
+@test "lock: a gplay-cli entry records its backend, from the config key" {
+  { printf 'gplay_backend: gplay-cli\n'; cat "$(fixture lock.yaml)"; } > "$CONFIG.new" && mv -f "$CONFIG.new" "$CONFIG"
+  run cmd_lock -c "$CONFIG"
+  lock="$BATS_TEST_TMPDIR/devices/phone.lock.json"
+  [ "$(jq -r '.apps["com.example.play"].backend' "$lock")" = gplay-cli ]
+  # a github entry is not touched
+  [ "$(jq -r '.apps["com.example.gh"].backend // "none"' "$lock")" = none ]
+}
+
+@test "lock: DECLAROID_GPLAY_BACKEND wins over the config key" {
+  { printf 'gplay_backend: gplay-cli\n'; cat "$(fixture lock.yaml)"; } > "$CONFIG.new" && mv -f "$CONFIG.new" "$CONFIG"
+  DECLAROID_GPLAY_BACKEND=gplaydl run cmd_lock -c "$CONFIG"
+  lock="$BATS_TEST_TMPDIR/devices/phone.lock.json"
+  [ "$(jq -r '.apps["com.example.play"] | has("backend")' "$lock")" = false ]
+}
+
+@test "lock: a gplaydl entry is not reused for gplay-cli, and the hash is cached per backend" {
+  lock="$BATS_TEST_TMPDIR/devices/phone.lock.json"
+  old="sha256-$(printf 'f%.0s' {1..43})="
+  printf '{"version":1,"apps":{"com.example.play":{"store":"gplay","versionCode":85022643,"arch":"arm64","hash":"%s"}}}\n' "$old" > "$lock"
+  # unchanged version code and backend: no download
+  run cmd_lock -c "$CONFIG"
+  [ ! -e "$BATS_TEST_TMPDIR/hashed" ]
+  [ "$(jq -r '.apps["com.example.play"].hash' "$lock")" = "$old" ]
+  # another backend: downloaded again, hash cached apart from gplaydl's
+  DECLAROID_GPLAY_BACKEND=gplay-cli run cmd_lock -c "$CONFIG"
+  [ "$(cat "$BATS_TEST_TMPDIR/hashed")" = "com.example.play 85022643" ]
+  [ "$(jq -r '.apps["com.example.play"].hash' "$lock")" != "$old" ]
+  [ -f "$CACHE_ROOT/com.example.play/.lock-hash-gplay-cli-85022643-arm64" ]
 }

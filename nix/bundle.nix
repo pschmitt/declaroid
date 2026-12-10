@@ -1,7 +1,8 @@
 # Builds a directory of APKs from declaroid lock files (`declaroid lock`):
 # one fixed-output fetchurl per app, linked as <pkg>.apk; a Google Play app
-# is a fixed-output derivation running gplaydl at its pinned version code,
-# linked as the directory <pkg>/ (base + split APKs). The same app in
+# is a fixed-output derivation running gplaydl (or gplay-cli) at its pinned version code,
+# linked as the directory <pkg>/ (base + split APKs); the lock entry's
+# "backend" (default gplaydl) says which tool the hash was made with. The same app in
 # several bundles is the same store path, so it is downloaded (or
 # substituted from a binary cache) once. Install from it with
 # `declaroid apply --bundle <result>`.
@@ -11,8 +12,10 @@
   linkFarm,
   stdenvNoCC,
   cacert,
-  # The gplaydl that downloads Play apps (the flake passes its own).
+  # The gplaydl and gplay-cli that download Play apps (the flake passes its
+  # own).
   gplaydl,
+  gplay-cli,
 }:
 {
   # One lock file, or several (one per device config) merged into one
@@ -34,17 +37,30 @@ let
       lock.version or null == 1
     ) "${toString file}: unsupported declaroid lock version";
     lock.apps;
-  # A fixed-output derivation: gplaydl needs the network, the NAR hash of
-  # the directory it fills pins the result. Once built and cached, Play no
-  # longer has to serve that version code.
+  # A fixed-output derivation: the downloader needs the network, the NAR
+  # hash of the directory it fills pins the result. Once built and cached,
+  # Play no longer has to serve that version code. Which downloader ran
+  # when `declaroid lock` made the hash is the entry's "backend": the file
+  # names, so the hash, differ between them. gplay-cli's output is turned
+  # into the same plain APK files by declaroid's own gplay_cli_download
+  # (the script is sourced, it only defines functions when not executed).
+  # The fixed-output derivation is anonymous: a Google account session
+  # (DECLAROID_GPLAY_CLI_SESSION) is for `declaroid lock` and `apply`.
   fetchGplay =
     pkg: app:
+    let
+      backend = app.backend or "gplaydl";
+    in
+    assert lib.assertMsg (lib.elem backend [
+      "gplaydl"
+      "gplay-cli"
+    ]) "${pkg}: unsupported Google Play backend ${backend}";
     stdenvNoCC.mkDerivation {
       name = "${pkg}-${toString app.versionCode}";
       nativeBuildInputs = [
-        gplaydl
         cacert
-      ];
+      ]
+      ++ (if backend == "gplay-cli" then [ gplay-cli ] else [ gplaydl ]);
       outputHashMode = "recursive";
       outputHashAlgo = null;
       outputHash = app.hash;
@@ -55,9 +71,21 @@ let
         runHook preBuild
         export HOME="$TMPDIR"
         mkdir "$out"
-        gplaydl download ${lib.escapeShellArg pkg} -o "$out" -a ${
-          lib.escapeShellArg (app.arch or "arm64")
-        } -v ${toString app.versionCode}
+      ''
+      + (
+        if backend == "gplay-cli" then
+          ''
+            source ${../declaroid}
+            gplay_cli_download ${lib.escapeShellArg pkg} "$out" ${toString app.versionCode}
+          ''
+        else
+          ''
+            gplaydl download ${lib.escapeShellArg pkg} -o "$out" -a ${
+              lib.escapeShellArg (app.arch or "arm64")
+            } -v ${toString app.versionCode}
+          ''
+      )
+      + ''
         runHook postBuild
       '';
       installPhase = "true";

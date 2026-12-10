@@ -9,7 +9,7 @@ Do not include private hostnames, device identifiers, network addresses or topol
 
 `declaroid` is a single bash script (repo root, no extension) that installs
 and uninstalls Android apps on a device from a declarative YAML config, using
-`gplaydl` (Google Play), `fdroidcl` (F-Droid), a GitHub repo's release
+`gplaydl` or `gplay-cli` (Google Play), `fdroidcl` (F-Droid), a GitHub repo's release
 assets, or a local APK file as the source. Packaged via `flake.nix` +
 `pkgs/declaroid` (a `makeWrapper` derivation) and `pkgs/gplaydl` (not in
 nixpkgs, so vendored here). Zsh completion lives at `completions/_declaroid`.

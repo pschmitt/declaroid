@@ -13,14 +13,17 @@ write elsewhere):
   none).
 - `fdroid`/`izzyondroid`: the APK fdroidcl picks, after refreshing the
   repo index once per run.
-- `gplay`: the version code Google Play serves now (`gplaydl info`), the
-  architecture (`arm64`) and the SRI NAR hash of the directory
+- `gplay`: the version code Google Play serves now (`gplaydl info`, or
+  `gplay-cli info` with the [gplay-cli backend](stores.md#backends-gplaydl-and-gplay-cli)),
+  the architecture (`arm64`) and the SRI NAR hash of the directory
   `gplaydl download PKG -a arm64 -v VERSIONCODE` fills (base APK, splits and
   extras, as `apply` installs them). `lock` downloads it once into a
   temporary directory under the cache root to hash it, and not again while
-  the version code is unchanged. The entry is
-  `{"store": "gplay", "versionCode": 85124331, "arch": "arm64", "hash": "sha256-..."}`.
-  It needs `gplaydl` and `nix` on the PATH.
+  the version code and backend are unchanged. The entry is
+  `{"store": "gplay", "versionCode": 85124331, "arch": "arm64", "hash": "sha256-..."}`;
+  one made by gplay-cli also has `"backend": "gplay-cli"` (the file names,
+  so the hash, differ between the backends; no field means gplaydl).
+  It needs `gplaydl` (or `gplay-cli`) and `nix` on the PATH.
 - `local` apps are not locked: they already name a file.
 
 `if:` conditions are not evaluated, so one lock covers every device a
@@ -34,7 +37,9 @@ The flake's `lib.mkBundle` turns a lock file into one directory of APKs,
 `<pkg>.apk` each, every one a fixed-output `fetchurl`. A Google Play app is
 instead a directory `<pkg>/` of base and split APKs: a fixed-output
 derivation (`outputHashMode = "recursive"`) whose builder runs `gplaydl`
-(the flake's own, passed in by `lib.mkBundle`) with the pinned version code.
+(the flake's own, passed in by `lib.mkBundle`) with the pinned version code,
+or `gplay-cli` for an entry whose `backend` is `gplay-cli`, anonymously
+(the Google account session of `lock` is not available in the sandbox).
 Once built and pushed to a binary cache, hosts substitute it even after Play
 stops serving that version; building it anew needs Play to still serve it
 and an anonymous token from the dispenser:
