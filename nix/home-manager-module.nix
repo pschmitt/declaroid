@@ -213,6 +213,11 @@ in
       if lib.isString cfg.bundle then { text = cfg.bundle + "\n"; } else { source = cfg.bundle; }
     );
 
+    # The device configs too, for `declaroid -c ~/.config/declaroid/devices/NAME.yaml`.
+    xdg.configFile."declaroid/devices" = lib.mkIf (cfg.devices != { }) {
+      source = "${configDir}/devices";
+    };
+
     xdg.configFile."declaroid/apps.yaml" = lib.mkMerge [
       (lib.mkIf (cfg.configPath != null) {
         source = config.lib.file.mkOutOfStoreSymlink cfg.configPath;

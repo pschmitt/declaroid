@@ -87,6 +87,7 @@ pkgs.runCommand "declaroid-hm-module"
     [ "$(yq -r '.apps[1].repo' "$phone")" = example/mine ]
     # apk is Nix-only, not a declaroid key
     [ "$(yq -r '.apps[1] | has("apk")' "$phone")" = false ]
+    [ "$(yq -r '.device' ${xdg.configFile."declaroid/devices".source}/phone.yaml)" = redfin ]
     bundle=${xdg.configFile."declaroid/bundle".source}
     cmp ${apk} "$bundle/org.example.mine.apk"
     [ ! -e "$bundle/com.google.android.apps.maps.apk" ]

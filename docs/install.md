@@ -86,9 +86,10 @@ programs.declaroid = {
 };
 ```
 
-The module writes the device configs and a meta config over them to
+The module writes a meta config over the devices to
 `~/.config/declaroid/apps.yaml`, so `declaroid apply` applies every
-device. Every `apk` and `lockFile` goes into the default `bundle` (see
+device, and each device's own config to
+`~/.config/declaroid/devices/NAME.yaml` (for `-c`, or `lock -c ... -o`). Every `apk` and `lockFile` goes into the default `bundle` (see
 [Nix bundles](nix-bundles.md)); an app without one installs from its
 `store:`. Composition is plain Nix (`let` bindings, `++`, `lib.optionals`);
 `imports:` with absolute paths still works for app lists kept as YAML.
