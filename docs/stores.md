@@ -26,44 +26,58 @@ hangs. On a device without the Play Store (no GApps) no installer is
 recorded and splits go through `adb install-multiple`.
 
 `declaroid lock` can pin a gplay app to a version code and the NAR hash of its
-download (arm64, base + splits + extras), and `lib.mkBundle` builds it as a
-fixed-output derivation, so Nix fetches it once and caches it (see
-[Nix bundles](nix-bundles.md)). `apply` then installs the bundled directory
-through the same split-install path instead of downloading.
+download (arm64, base + splits + extras). Nix does not download it:
+`lib.mkBundle` asks for it with `requireFile`, like a proprietary font, and
+`declaroid fetch` adds it to the store outside Nix (or a binary cache
+provides it), see [Nix bundles](nix-bundles.md). `apply` then installs the
+bundled directory through the same split-install path instead of
+downloading.
 
 #### Backends: `gplaydl` and `gplay-cli`
 
 Play apps are downloaded with [gplaydl](https://github.com/rehmatworks/gplaydl)
-by default. [gplay-cli](https://github.com/vichhka-git/gplay-cli) (Rust,
-packaged in the flake as `packages.<system>.gplay-cli`, on `declaroid`'s
-PATH) is an alternative, selected by the top-level config key
-`gplay_backend: gplay-cli` or the environment variable
-`DECLAROID_GPLAY_BACKEND=gplaydl|gplay-cli`; the variable wins. It applies to
-`apply`, `lock` and `download` (`search` and `add` always use gplaydl).
-`gplay_backend:` cascades in from `imports:` like `store:` does.
+or [gplay-cli](https://github.com/vichhka-git/gplay-cli) (Rust, packaged in
+the flake as `packages.<system>.gplay-cli`, on `declaroid`'s PATH). The
+backend is, in this order: the environment variable
+`DECLAROID_GPLAY_BACKEND=gplaydl|gplay-cli`, the top-level config key
+`gplay_backend:` (it cascades in from `imports:` like `store:` does),
+**gplay-cli when a Google account is configured** (below), else gplaydl. It
+applies to `apply`, `lock`, `fetch` and `download` (`search` and `add` always
+use gplaydl). `fetch` uses the backend recorded in the lock entry, because
+the hash depends on it.
 
 Both default to Aurora's shared anonymous token dispenser, whose accounts
-Google Play throttles: a `lock` over many apps fails intermittently. gplay-cli
-can sign in with a dedicated Google account instead. Run
-`gplay-cli auth login --email you@example.org --token oauth2_4/...` once
-(as a user, which writes `~/.config/gplay-cli/session.json`) and point
-declaroid at that file:
+Google Play throttles: a `lock` over many apps fails intermittently.
+gplay-cli can sign in with a dedicated Google account instead, in either of
+two ways (both may be set):
 
-```console
-$ export DECLAROID_GPLAY_BACKEND=gplay-cli
-$ export DECLAROID_GPLAY_CLI_SESSION=/path/to/session.json
-$ declaroid lock -c android/mp4.yaml
-```
+- **A master token** (recommended): a file holding the account's Google
+  `aas_et/...` token and the account's address:
 
-declaroid copies the file into a private temporary `HOME` for each gplay-cli
-call (mode 0700, removed afterwards) and never passes or prints the token, so
-your own gplay-cli session is untouched. gplay-cli ignores a session older
-than 12 hours and then silently uses an anonymous one; declaroid resets the
-copy's timestamp to avoid that. Without
-`DECLAROID_GPLAY_CLI_SESSION`, gplay-cli runs anonymously with its own cached
-session. The fixed-output derivations of [Nix bundles](nix-bundles.md) are
-always anonymous: they are only built when no binary cache has the app, so
-push a locked bundle to a cache.
+  ```console
+  $ export DECLAROID_GPLAY_AAS_TOKEN_FILE=/run/secrets/gplay-aas-token
+  $ export DECLAROID_GPLAY_EMAIL=me@example.org
+  $ declaroid lock -c android/mp4.yaml
+  ```
+
+  declaroid creates the session itself: in a private temporary `HOME` (mode
+  0700, removed at exit) it runs `gplay-cli auth login -e "$DECLAROID_GPLAY_EMAIL"`
+  and feeds the token to the prompt through a pty (a small `python3`
+  helper). The token is read from the file by the helper, never an argument
+  or environment variable, and blanked in any output. One login serves the
+  whole run.
+- **A session file**: `gplay-cli auth login --email you@example.org --token ...`
+  once (which writes `~/.config/gplay-cli/session.json`) and
+  `export DECLAROID_GPLAY_CLI_SESSION=/path/to/session.json`. declaroid
+  copies it into the private `HOME`, so your own gplay-cli session is
+  untouched. gplay-cli ignores a session older than 12 hours and then
+  silently uses an anonymous one; declaroid resets the copy's timestamp to
+  avoid that.
+
+With both set, the session file is tried first, and a missing, unusable or
+rejected session is replaced by a login with the token (once per call). With
+neither, gplay-cli runs anonymously with its own cached session. Declared in
+Home Manager with `programs.declaroid.gplay` (see [Install](install.md)).
 
 The files gplay-cli writes differ from gplaydl's: it puts a split app in a
 `<pkg>_<version>/` folder (plus an `.apks` bundle, which declaroid turns off

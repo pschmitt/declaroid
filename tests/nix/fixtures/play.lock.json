@@ -1,0 +1,23 @@
+{
+  "apps": {
+    "com.example.cli": {
+      "arch": "arm64",
+      "backend": "gplay-cli",
+      "hash": "sha256-q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=",
+      "store": "gplay",
+      "versionCode": 7
+    },
+    "com.example.play": {
+      "arch": "arm64",
+      "hash": "sha256-zs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs4=",
+      "store": "gplay",
+      "versionCode": 85124331
+    },
+    "org.example.gh": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "store": "github",
+      "url": "https://example.org/a.apk"
+    }
+  },
+  "version": 1
+}

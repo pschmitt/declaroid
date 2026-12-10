@@ -47,7 +47,9 @@ instead of producing two contradictory rows for the same app. An import can
 itself have its own `imports:` (resolved recursively), and a cycle is
 detected and rejected rather than hanging.
 
-`enforce:`/`grant_permissions:`/`store:`/`gplay_backend:` cascade in differently -- as a
+`enforce:`/`grant_permissions:`/`store:`/`gplay_backend:` (default: gplay-cli when a
+Google account is configured, else gplaydl; see
+[Stores](stores.md#backends-gplaydl-and-gplay-cli)) cascade in differently -- as a
 scalar override, not a concatenation: the importing file's own value wins
 if it sets the key at all, otherwise the last import in the list that
 sets it does. This is what lets a shared `imports/base.yaml` carry a

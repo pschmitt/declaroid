@@ -21,6 +21,10 @@ let
         type = lib.types.listOf lib.types.attrs;
         default = [ ];
       };
+      home.sessionVariables = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+      };
       home.packages = lib.mkOption {
         type = lib.types.listOf lib.types.package;
         default = [ ];
@@ -45,6 +49,11 @@ let
         programs.declaroid = {
           enable = true;
           extraConfigs = [ "/home/me/android/tablet.yaml" ];
+          gplay = {
+            email = "me@example.org";
+            aasTokenFile = "/run/secrets/gplay-aas-token";
+            sessionFile = "/run/secrets/gplay-session.json";
+          };
           devices.phone = {
             device = "redfin";
             store = "gplay";
@@ -69,8 +78,31 @@ let
   };
   inherit (eval.config) xdg;
   failed = lib.filter (a: !a.assertion) eval.config.assertions;
+  # The credentials' paths stay runtime strings; a store path or a token
+  # file without an email is refused.
+  bad = lib.evalModules {
+    specialArgs = { inherit pkgs; };
+    modules = [
+      stubs
+      self.homeManagerModules.default
+      {
+        programs.declaroid = {
+          enable = true;
+          gplay.aasTokenFile = "${pkgs.writeText "token" "x"}";
+        };
+      }
+    ];
+  };
+  badFailed = lib.filter (a: !a.assertion) bad.config.assertions;
 in
 assert failed == [ ];
+assert lib.length badFailed == 2;
+assert
+  eval.config.home.sessionVariables == {
+    DECLAROID_GPLAY_EMAIL = "me@example.org";
+    DECLAROID_GPLAY_AAS_TOKEN_FILE = "/run/secrets/gplay-aas-token";
+    DECLAROID_GPLAY_CLI_SESSION = "/run/secrets/gplay-session.json";
+  };
 pkgs.runCommand "declaroid-hm-module"
   {
     nativeBuildInputs = [ pkgs.yq-go ];

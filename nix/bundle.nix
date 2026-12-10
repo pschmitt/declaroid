@@ -1,21 +1,19 @@
 # Builds a directory of APKs from declaroid lock files (`declaroid lock`):
 # one fixed-output fetchurl per app, linked as <pkg>.apk; a Google Play app
-# is a fixed-output derivation running gplaydl (or gplay-cli) at its pinned version code,
-# linked as the directory <pkg>/ (base + split APKs); the lock entry's
-# "backend" (default gplaydl) says which tool the hash was made with. The same app in
-# several bundles is the same store path, so it is downloaded (or
-# substituted from a binary cache) once. Install from it with
-# `declaroid apply --bundle <result>`.
+# is a recursive fixed-output path named <pkg>-<versionCode> that Nix cannot
+# fetch (Play needs a session, and anonymous downloads are throttled):
+# `requireFile` asks for it to be added to the store first, outside Nix, with
+# `declaroid fetch <lock file>`, and is satisfied by it or by a binary cache.
+# The path is the one `nix-store --add-fixed --recursive sha256` makes of the
+# directory of base + split APKs, which is what `declaroid lock` and `fetch`
+# add, so existing lock files keep working. It is linked as the directory
+# <pkg>/. The same app in several bundles is the same store path. Install
+# from the bundle with `declaroid apply --bundle <result>`.
 {
   lib,
   fetchurl,
   linkFarm,
-  stdenvNoCC,
-  cacert,
-  # The gplaydl and gplay-cli that download Play apps (the flake passes its
-  # own).
-  gplaydl,
-  gplay-cli,
+  requireFile,
 }:
 {
   # One lock file, or several (one per device config) merged into one
@@ -37,62 +35,50 @@ let
       lock.version or null == 1
     ) "${toString file}: unsupported declaroid lock version";
     lock.apps;
-  # A fixed-output derivation: the downloader needs the network, the NAR
-  # hash of the directory it fills pins the result. Once built and cached,
-  # Play no longer has to serve that version code. Which downloader ran
-  # when `declaroid lock` made the hash is the entry's "backend": the file
-  # names, so the hash, differ between them. gplay-cli's output is turned
-  # into the same plain APK files by declaroid's own gplay_cli_download
-  # (the script is sourced, it only defines functions when not executed).
-  # The fixed-output derivation is anonymous: a Google account session
-  # (DECLAROID_GPLAY_CLI_SESSION) is for `declaroid lock` and `apply`.
+  # The recursive fixed-output path of a Play app. It has no builder: if it
+  # is neither in the store nor substitutable, building fails with `message`.
+  # Backend and architecture only matter for fetching it (declaroid reads
+  # them from the lock entry): the hash covers the result.
   fetchGplay =
     pkg: app:
     let
-      backend = app.backend or "gplaydl";
-    in
-    assert lib.assertMsg (lib.elem backend [
-      "gplaydl"
-      "gplay-cli"
-    ]) "${pkg}: unsupported Google Play backend ${backend}";
-    stdenvNoCC.mkDerivation {
       name = "${pkg}-${toString app.versionCode}";
-      nativeBuildInputs = [
-        cacert
-      ]
-      ++ (if backend == "gplay-cli" then [ gplay-cli ] else [ gplaydl ]);
-      outputHashMode = "recursive";
-      outputHashAlgo = null;
-      outputHash = app.hash;
-      SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
-      dontUnpack = true;
-      dontFixup = true;
-      buildPhase = ''
-        runHook preBuild
-        export HOME="$TMPDIR"
-        mkdir "$out"
-      ''
-      + (
-        if backend == "gplay-cli" then
-          ''
-            source ${../declaroid}
-            gplay_cli_download ${lib.escapeShellArg pkg} "$out" ${toString app.versionCode}
-          ''
-        else
-          ''
-            gplaydl download ${lib.escapeShellArg pkg} -o "$out" -a ${
-              lib.escapeShellArg (app.arch or "arm64")
-            } -v ${toString app.versionCode}
-          ''
-      )
-      + ''
-        runHook postBuild
+    in
+    (requireFile {
+      inherit name;
+      inherit (app) hash;
+      hashMode = "recursive";
+      message = ''
+        The Google Play app ${pkg} (versionCode ${toString app.versionCode}) is not in the Nix store.
+
+        Google Play apps are fetched outside Nix. Add it with
+
+          declaroid fetch <the lock file>
+
+        (`declaroid lock` adds what it downloads, too), or by hand: put the
+        base and split APKs of exactly that version into a directory named
+        ${name} and run
+
+          nix-store --add-fixed --recursive sha256 ${name}
+
+        The result must have the hash ${app.hash}.
       '';
-      installPhase = "true";
-    };
-  apps = lib.foldl' (acc: file: acc // readLock file) { } (lib.filter (f: f != null) lockFiles);
+    }).overrideAttrs
+      (old: {
+        # requireFile marks its result unfree, which would make evaluating
+        # a bundle fail for everyone without allowUnfree; the app's own
+        # license is not what this path (a pinned file) is about.
+        meta = removeAttrs old.meta [ "license" ];
+      });
+  # An app given as an APK is not also asked for from Play.
+  apps = lib.filterAttrs (pkg: _: !(apks ? ${pkg})) (
+    lib.foldl' (acc: file: acc // readLock file) { } (lib.filter (f: f != null) lockFiles)
+  );
+  # The Play apps' paths by package id (the bundle's own dependencies; for
+  # the flake check that they are where `declaroid fetch` puts them).
+  playApps = lib.mapAttrs fetchGplay (lib.filterAttrs (_: app: (app.store or null) == "gplay") apps);
 in
-linkFarm name (
+(linkFarm name (
   lib.mapAttrsToList
     (name: path: {
       inherit name path;
@@ -101,7 +87,7 @@ linkFarm name (
       lib.mapAttrs' (
         pkg: app:
         if (app.store or null) == "gplay" then
-          lib.nameValuePair pkg (fetchGplay pkg app)
+          lib.nameValuePair pkg playApps.${pkg}
         else
           lib.nameValuePair "${pkg}.apk" (fetchurl {
             name = "${pkg}.apk";
@@ -110,4 +96,9 @@ linkFarm name (
       ) apps
       // lib.mapAttrs' (pkg: path: lib.nameValuePair "${pkg}.apk" path) apks
     )
-)
+)).overrideAttrs
+  (old: {
+    passthru = (old.passthru or { }) // {
+      inherit playApps;
+    };
+  })

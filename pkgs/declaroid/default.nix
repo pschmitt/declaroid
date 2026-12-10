@@ -13,6 +13,7 @@
   gnused,
   findutils,
   util-linux,
+  python3,
   aapt,
   gplaydl,
   gplay-cli,
@@ -52,6 +53,8 @@ stdenvNoCC.mkDerivation {
           gnused
           findutils
           util-linux
+          # the pty helper that signs gplay-cli in with a master token
+          python3
           aapt
           gplaydl
           gplay-cli

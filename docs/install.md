@@ -43,9 +43,23 @@ package and (optionally) manages
     configPath = "${config.home.homeDirectory}/dotfiles/android/all.yaml";
     # Optional: install from a Nix-built APK bundle (see `lock`).
     bundle = "path:${config.home.homeDirectory}/dotfiles#android-apks";
+    # Optional: a Google account for the Play downloads (credentials are
+    # runtime paths, e.g. sops-nix secrets, never store paths). With one,
+    # gplay-cli is the default backend.
+    gplay = {
+      email = "me@example.org";
+      aasTokenFile = "/run/secrets/declaroid-gplay-aas-token";
+      # sessionFile = "/run/secrets/declaroid-gplay-session.json";
+    };
   };
 }
 ```
+
+`gplay.email`, `gplay.aasTokenFile` and `gplay.sessionFile` become the
+session variables `DECLAROID_GPLAY_EMAIL`, `DECLAROID_GPLAY_AAS_TOKEN_FILE`
+and `DECLAROID_GPLAY_CLI_SESSION` (see
+[Stores](stores.md#backends-gplaydl-and-gplay-cli)); `aasTokenFile` needs
+`email`, and neither file may be a Nix store path.
 
 Setting `configPath` is optional but recommended over relying on
 `$DECLAROID_CONFIG` alone: a shell whose environment predates that

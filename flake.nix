@@ -49,11 +49,7 @@
 
       # lib.mkBundle pkgs { lockFile = ./android/mp4.lock.json; } -- the
       # APKs of a declaroid lock file as one directory (see nix/bundle.nix).
-      lib.mkBundle =
-        pkgs:
-        pkgs.callPackage ./nix/bundle.nix {
-          inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) gplaydl gplay-cli;
-        };
+      lib.mkBundle = pkgs: pkgs.callPackage ./nix/bundle.nix { };
 
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
 
@@ -83,6 +79,8 @@
 
           hm-module = import ./tests/nix/hm-module.nix { inherit self pkgs; };
 
+          bundle-requirefile = import ./tests/nix/bundle.nix { inherit self pkgs; };
+
           actionlint = pkgs.runCommand "declaroid-actionlint" { nativeBuildInputs = [ pkgs.actionlint ]; } ''
             actionlint ${./.github/workflows}/*.yml
             touch "$out"
@@ -102,6 +100,8 @@
                   pkgs.bats
                   pkgs.yq-go
                   pkgs.jq
+                  # the Google Play login helper's pty
+                  pkgs.python3
                 ];
               }
               ''
@@ -125,6 +125,7 @@
               pkgs.android-tools
               pkgs.yq-go
               pkgs.jq
+              pkgs.python3
               pkgs.aapt
               pkgs.fdroidcl
               pkgs.fzf

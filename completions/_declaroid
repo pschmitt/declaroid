@@ -64,7 +64,7 @@ _declaroid_commands() {
     'add:Search, then append the picked app to the config'
     'download:Search, then download the picked app'\''s APK(s)'
     'dl:Alias for download'
-    'fetch:Alias for download'
+    'fetch:Put the lock files'\'' Google Play apps into the Nix store'
     'devices:List connected adb devices'
     'list:Alias for devices'
     'clear-cache:Remove cached APK downloads'
@@ -110,6 +110,14 @@ _declaroid() {
             '(-c --config)'{-c,--config}'[Config file]:config:_files -g "*.y(a|)ml"' \
             '(-o --output)'{-o,--output}'[Lock file to write]:lock file:_files'
           ;;
+        fetch)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Config whose lock file to use]:config:_files -g "*.y(a|)ml"' \
+            '--push[Push the added paths with niks3 push --stdin]' \
+            '(-k --dry-run --dryrun)'{-k,--dry-run,--dryrun}'[Print what would be downloaded]' \
+            '(-h --help)'{-h,--help}'[Show help]' \
+            '*:lock file:_files -g "*.lock.json"'
+          ;;
         modules)
           _declaroid_common_args \
             '--root-framework[Force which root framework to use]:framework:(apatch magisk)' \
@@ -130,7 +138,7 @@ _declaroid() {
             '(-k --dry-run --dryrun)'{-k,--dry-run,--dryrun}'[Print the YAML entry instead of writing it]' \
             '(-h --help)'{-h,--help}'[Show help]'
           ;;
-        download|dl|fetch)
+        download|dl)
           _arguments \
             '(-o --output)'{-o,--output}'[Directory to save the downloaded APK(s) in]:directory:_files -/' \
             '--store[Store(s) to search]:store:(gplay fdroid izzyondroid any)' \

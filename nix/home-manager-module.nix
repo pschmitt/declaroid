@@ -122,6 +122,42 @@ in
       '';
     };
 
+    gplay = {
+      email = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "me@example.org";
+        description = ''
+          Address of the Google account gplay-cli signs in as (exported as
+          `DECLAROID_GPLAY_EMAIL`); needed with `aasTokenFile`.
+        '';
+      };
+      aasTokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/run/secrets/declaroid-gplay-aas-token";
+        description = ''
+          Runtime path of a file holding the Google master token
+          (`aas_et/...`) of that account (exported as
+          `DECLAROID_GPLAY_AAS_TOKEN_FILE`). `declaroid` signs gplay-cli in
+          with it, in a private temporary HOME, whenever a Google Play
+          download needs the account. A string, not a path: the token must
+          never be copied into the Nix store (use sops-nix or the like).
+        '';
+      };
+      sessionFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/run/secrets/declaroid-gplay-session.json";
+        description = ''
+          Runtime path of a gplay-cli `session.json` (exported as
+          `DECLAROID_GPLAY_CLI_SESSION`), used before a login with
+          `aasTokenFile`. A string, never a store path (it holds
+          credentials).
+        '';
+      };
+    };
+
     devices = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule deviceModule);
       default = { };
@@ -203,9 +239,28 @@ in
         assertion = cfg.devices == { } || cfg.configPath == null;
         message = "programs.declaroid: set either devices or configPath, not both.";
       }
+      {
+        assertion = cfg.gplay.aasTokenFile == null || cfg.gplay.email != null;
+        message = "programs.declaroid.gplay.aasTokenFile needs programs.declaroid.gplay.email.";
+      }
+      {
+        assertion = lib.all (f: f == null || !(lib.hasPrefix builtins.storeDir f)) [
+          cfg.gplay.aasTokenFile
+          cfg.gplay.sessionFile
+        ];
+        message = "programs.declaroid.gplay: aasTokenFile and sessionFile are credentials and must not be in the Nix store.";
+      }
     ];
 
     home.packages = [ cfg.package ];
+
+    # With an account configured, declaroid defaults to the gplay-cli
+    # backend (see docs/stores.md).
+    home.sessionVariables = lib.filterAttrs (_: v: v != null) {
+      DECLAROID_GPLAY_EMAIL = cfg.gplay.email;
+      DECLAROID_GPLAY_AAS_TOKEN_FILE = cfg.gplay.aasTokenFile;
+      DECLAROID_GPLAY_CLI_SESSION = cfg.gplay.sessionFile;
+    };
 
     programs.declaroid.bundle = lib.mkIf (cfg.devices != { }) (lib.mkDefault bundle);
 

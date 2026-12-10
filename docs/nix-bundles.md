@@ -18,8 +18,9 @@ write elsewhere):
   the architecture (`arm64`) and the SRI NAR hash of the directory
   `gplaydl download PKG -a arm64 -v VERSIONCODE` fills (base APK, splits and
   extras, as `apply` installs them). `lock` downloads it once into a
-  temporary directory under the cache root to hash it, and not again while
-  the version code and backend are unchanged. The entry is
+  temporary directory under the cache root to hash it, adds that directory
+  to the Nix store as `<pkg>-<versionCode>` (see below), and does not
+  download again while the version code and backend are unchanged. The entry is
   `{"store": "gplay", "versionCode": 85124331, "arch": "arm64", "hash": "sha256-..."}`;
   one made by gplay-cli also has `"backend": "gplay-cli"` (the file names,
   so the hash, differ between the backends; no field means gplaydl).
@@ -35,14 +36,52 @@ hash mismatch until the next `lock`.
 
 The flake's `lib.mkBundle` turns a lock file into one directory of APKs,
 `<pkg>.apk` each, every one a fixed-output `fetchurl`. A Google Play app is
-instead a directory `<pkg>/` of base and split APKs: a fixed-output
-derivation (`outputHashMode = "recursive"`) whose builder runs `gplaydl`
-(the flake's own, passed in by `lib.mkBundle`) with the pinned version code,
-or `gplay-cli` for an entry whose `backend` is `gplay-cli`, anonymously
-(the Google account session of `lock` is not available in the sandbox).
-Once built and pushed to a binary cache, hosts substitute it even after Play
-stops serving that version; building it anew needs Play to still serve it
-and an anonymous token from the dispenser:
+instead a directory `<pkg>/` of base and split APKs, and **Nix does not
+download it**: Google Play needs an account session and throttles anonymous
+ones, which cannot be given to a sandboxed build. It is a `requireFile`, the
+way proprietary fonts are handled: a recursive fixed-output store path named
+`<pkg>-<versionCode>` with the lock entry's hash, that must already be in the
+store (or in a binary cache). Building a bundle whose Play app is missing
+fails with a message that names the app, its version code and the command
+that adds it:
+
+```console
+$ declaroid fetch android/mp4.lock.json
+```
+
+The path is exactly what `nix-store --add-fixed --recursive sha256` makes of
+a directory named `<pkg>-<versionCode>` holding the APKs, which is what `lock`
+and `fetch` add, so lock files made before this change keep working
+unchanged.
+
+### `fetch`
+
+`declaroid fetch [LOCKFILE...]` provides every Google Play app of the lock
+files (default: the lock file of the config `-c`/`$DECLAROID_CONFIG`, like
+`lock`; a meta config's devices each) in the store. For each one it
+computes the store path (`nix-store --print-fixed-path`), and
+
+1. skips it if the path is valid,
+2. else tries to substitute it from the configured binary caches
+   (`nix-store --realise`),
+3. else downloads exactly that version code outside Nix with the backend and
+   architecture the lock entry names (`gplay-cli download PKG VERSIONCODE`,
+   or `gplaydl download PKG -a ARCH -v VERSIONCODE`), checks the NAR hash
+   against the lock and adds it with `nix-store --add-fixed --recursive sha256`.
+
+Progress is logged as `[i/N] <pkg>-<versionCode> (<pkg>)`; it exits non-zero
+and lists every app it could not provide. `--push` pushes what it added with
+`niks3 push --stdin` (a warning if `niks3` is not on the PATH); `-k` only
+reports what it would download. A download needs the account of
+[Stores](stores.md#backends-gplaydl-and-gplay-cli) for reliability, but works
+anonymously for the current version of an app too.
+
+Limitation: only the version code Play serves *now* can be relied on. Play
+often refuses an older version code (or serves other files, which the hash
+check rejects); gplay-cli asks for the code verbatim, gplaydl with `-v`. An
+old lock entry therefore has to come from a binary cache (`fetch --push` after
+`lock`, on any machine) or be fetched while it is current: run `lock` and
+`fetch --push` when you bump a bundle.
 
 ```nix
 declaroid.lib.mkBundle pkgs {
@@ -59,14 +98,15 @@ hosts.
 
 `apply` installs every app found in the bundle from there (a `<pkg>/`
 directory with `adb install-multiple`, like a gplay download) and falls back
-to its store for the rest (apps added since the last `lock`). A rebuilt
-gplay fixed-output derivation fails with a hash mismatch if the Play
-dispenser's device profile delivers a different set of splits; `lock` again.
+to its store for the rest (apps added since the last `lock`). A Play app
+that `fetch` downloads with another hash than the lock (Play delivers a
+different set of splits than when the lock was made) is refused; `lock` again.
 The bundle is, in this order: `--bundle`, `$DECLAROID_BUNDLE`, or
 `${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/bundle`. Each can be a
 directory or a flake installable (`path:/home/me/dotfiles#android-apks`),
 which `apply` builds with `nix build` first; a bundle that cannot be built
-is a warning, not an error. The Home Manager module's `bundle` option
+(for example a Play app that `declaroid fetch` has not added yet) is a
+warning, not an error. The Home Manager module's `bundle` option
 writes that file:
 
 ```nix

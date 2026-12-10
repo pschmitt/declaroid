@@ -63,10 +63,23 @@ RESOLVED_CONFIG_CLEANUP_TRAP_SET=""
 # much still in scope whenever the trap actually runs.
 register_resolved_config_cleanup() {
   RESOLVED_CONFIG_CLEANUP_FILES+=("$1")
+  set_cleanup_trap
+}
 
+# Directories (the private HOME of a Google Play session) removed at exit
+# by the same single trap.
+declare -a CLEANUP_DIRS=()
+
+register_cleanup_dir() {
+  CLEANUP_DIRS+=("$1")
+  set_cleanup_trap
+}
+
+set_cleanup_trap() {
   if [[ -z "$RESOLVED_CONFIG_CLEANUP_TRAP_SET" ]]
   then
-    trap 'rm -f "${RESOLVED_CONFIG_CLEANUP_FILES[@]}"' EXIT
+    # shellcheck disable=SC2016 # expanded when the trap runs
+    trap 'rm -f "${RESOLVED_CONFIG_CLEANUP_FILES[@]}"; [[ ${#CLEANUP_DIRS[@]} -eq 0 ]] || rm -rf "${CLEANUP_DIRS[@]}"' EXIT
     RESOLVED_CONFIG_CLEANUP_TRAP_SET=1
   fi
 }
@@ -168,6 +181,11 @@ ${C_BOLD}Commands:${C_RESET}
               and sha256, and gplay apps to a version code and NAR hash,
               in CONFIG.lock.json, for Nix (lib.mkBundle) to fetch; local
               apps are not locked (-o FILE elsewhere)
+  ${C_CYAN}fetch${C_RESET} [LOCKFILE...]
+              Put the Google Play apps of lock files (default: the config's
+              lock file) into the Nix store, for lib.mkBundle: substituted
+              from a binary cache, else downloaded at exactly the locked
+              version code, outside Nix (--push: then niks3 push --stdin)
   ${C_CYAN}modules${C_RESET}     Show configured root modules (APatch APModules/Magisk modules)
               vs what's actually on the device, read-only, no changes made
               (--full also lists device modules that aren't in the config;
@@ -178,7 +196,7 @@ ${C_BOLD}Commands:${C_RESET}
   ${C_CYAN}add${C_RESET} QUERY
               Search, then append the picked app to the config (fzf picker
               with a preview of the YAML to be added, if more than one match)
-  ${C_CYAN}download${C_RESET} QUERY (aliases: ${C_CYAN}dl${C_RESET}, ${C_CYAN}fetch${C_RESET})
+  ${C_CYAN}download${C_RESET} QUERY (alias: ${C_CYAN}dl${C_RESET})
               Search, then download the picked app's APK(s) to -o/--output
               (default: the current directory) -- no device or config
               needed, same fzf picker as add
@@ -204,6 +222,8 @@ ${C_BOLD}Options:${C_RESET}
                           default: \$DECLAROID_BUNDLE)
                           (gplay only for download -- fdroid/izzyondroid cache on
                           fdroidcl's own terms, outside declaroid's control)
+      ${C_YELLOW}--push${C_RESET}              (fetch only) Push the paths fetch added to the binary cache with
+                          \`niks3 push --stdin\` (warns if niks3 is not on the PATH)
       ${C_YELLOW}--enforce${C_RESET}           (apply only) Also uninstall device apps that aren't in the config
                           (prompts once per device; see -y below)
   ${C_YELLOW}-g, --grant, --grant-permissions${C_RESET}
@@ -245,10 +265,14 @@ ${C_BOLD}Options:${C_RESET}
 ${C_BOLD}Config resolution order:${C_RESET} --config, \$DECLAROID_CONFIG,
 ${XDG_CONFIG_HOME:-\$HOME/.config}/declaroid/apps.yaml
 
-${C_BOLD}Google Play backend:${C_RESET} gplaydl (default) or gplay-cli, from
-\$DECLAROID_GPLAY_BACKEND, else the config's gplay_backend:. With gplay-cli,
-\$DECLAROID_GPLAY_CLI_SESSION=<session.json> (from \`gplay-cli auth login\`)
-downloads with that Google account instead of an anonymous session.
+${C_BOLD}Google Play backend:${C_RESET} gplaydl or gplay-cli, from
+\$DECLAROID_GPLAY_BACKEND, else the config's gplay_backend:, else gplay-cli
+when a Google account is configured, else gplaydl. The account for gplay-cli:
+\$DECLAROID_GPLAY_AAS_TOKEN_FILE=<file with a Google aas_et/... master token>
+and \$DECLAROID_GPLAY_EMAIL (declaroid signs in with them, in a private HOME),
+and/or \$DECLAROID_GPLAY_CLI_SESSION=<session.json> (from \`gplay-cli auth
+login\`); a session that is missing or rejected is replaced by a login with
+the token.
 
 ${C_BOLD}Device resolution order:${C_RESET} --device, \$TARGET_DEVICE, .device in the config.
 The value is matched as a case-insensitive substring against each connected
@@ -323,10 +347,12 @@ ${C_BOLD}Config schema:${C_RESET}
   device: <adb serial or substring query>   # optional, see device resolution above
   store: gplay|fdroid|izzyondroid|github|local|url  # optional top-level default, defaults to gplay
   profile: <name>|<user id>|all|current       # optional top-level default (apply only)
-  gplay_backend: gplaydl|gplay-cli            # optional, default gplaydl (apply/lock/download);
+  gplay_backend: gplaydl|gplay-cli            # optional, default gplay-cli with a Google account
+                                               # configured, else gplaydl (apply/lock/fetch/download);
                                                # \$DECLAROID_GPLAY_BACKEND wins. gplay-cli signs in
                                                # with a Google account when
-                                               # \$DECLAROID_GPLAY_CLI_SESSION names its session.json
+                                               # \$DECLAROID_GPLAY_AAS_TOKEN_FILE (+ _EMAIL) or
+                                               # \$DECLAROID_GPLAY_CLI_SESSION is set
   adb:                                        # optional
     start_cmd: <shell command>                 # optional; run (via \`bash -c\`) to bring up the
                                                  # adb connection when device resolution fails,
@@ -2705,28 +2731,47 @@ sha256_of_url() {
   rm -f "$tmp"
 }
 
-# Google Play backends: `gplaydl` (the default) or `gplay-cli`, selected by
+# Google Play backends: `gplaydl` or `gplay-cli`, selected by
 # $DECLAROID_GPLAY_BACKEND, else the config's top-level `gplay_backend:`
-# (see set_gplay_backend). Every Play call goes through gplay_download and
-# gplay_info_version_code below, which dispatch on gplay_backend.
+# (see set_gplay_backend), else gplay-cli when a Google account is
+# configured (gplay_account_configured), else gplaydl. Every Play call goes
+# through gplay_download and gplay_info_version_code below, which dispatch on
+# gplay_backend.
 GPLAY_BACKEND="${DECLAROID_GPLAY_BACKEND:-}"
 
+# True when a Google account is configured for gplay-cli: a session file
+# ($DECLAROID_GPLAY_CLI_SESSION) or a master token file
+# ($DECLAROID_GPLAY_AAS_TOKEN_FILE with $DECLAROID_GPLAY_EMAIL).
+gplay_account_configured() {
+  [[ -n "${DECLAROID_GPLAY_CLI_SESSION:-}" || -n "${DECLAROID_GPLAY_AAS_TOKEN_FILE:-}" ]]
+}
+
+gplay_default_backend() {
+  if gplay_account_configured
+  then
+    printf 'gplay-cli\n'
+  else
+    printf 'gplaydl\n'
+  fi
+}
+
 gplay_backend() {
-  printf '%s\n' "${GPLAY_BACKEND:-gplaydl}"
+  printf '%s\n' "${GPLAY_BACKEND:-$(gplay_default_backend)}"
 }
 
 # Sets GPLAY_BACKEND from the environment, else from $1's `gplay_backend:`
-# (a resolved config; optional), else gplaydl. Returns 2 for an unknown
-# backend.
+# (a resolved config; optional), else the default (gplay-cli with an
+# account, gplaydl without). Returns 2 for an unknown backend.
 set_gplay_backend() {
   local config="${1:-}" value="${DECLAROID_GPLAY_BACKEND:-}"
   if [[ -z "$value" && -n "$config" && -f "$config" ]]
   then
     value="$(yq -r '.gplay_backend // ""' "$config")"
   fi
-  case "${value:-gplaydl}" in
+  [[ -n "$value" ]] || value="$(gplay_default_backend)"
+  case "$value" in
     gplaydl|gplay-cli)
-      GPLAY_BACKEND="${value:-gplaydl}"
+      GPLAY_BACKEND="$value"
       ;;
     *)
       log_error "Invalid Google Play backend: $value (expected gplaydl or gplay-cli)"
@@ -2736,42 +2781,192 @@ set_gplay_backend() {
 }
 
 check_gplay_deps() {
-  check_deps "$(gplay_backend)"
+  check_deps "$(gplay_backend)" || return 1
+  gplay_session_prepare
 }
 
-# Runs gplay-cli. With $DECLAROID_GPLAY_CLI_SESSION set to a session.json
-# (from `gplay-cli auth login`), runs it with a private temporary HOME
-# holding a copy of that file, so the caller's own session is never touched
-# and the credentials are never passed as arguments or logged. gplay-cli
-# ignores a cached session older than 12 hours (and silently falls back to
-# an anonymous one), so the copy's created_at is set to now. Without the
-# variable gplay-cli runs as it is configured (anonymous by default).
+# With an account configured: creates the private HOME gplay-cli runs in
+# (once per process, removed at exit) and checks what logging in needs.
+# Called from the commands in the main shell, not a subshell, so that the
+# directory survives: the login itself is a file in it (session.json) that
+# the subshells of $(...) share.
+GPLAY_CLI_HOME="${GPLAY_CLI_HOME:-}"
+
+gplay_session_prepare() {
+  gplay_account_configured || return 0
+  if [[ -n "${DECLAROID_GPLAY_AAS_TOKEN_FILE:-}" ]]
+  then
+    check_deps python3 || return 1
+    if [[ -z "${DECLAROID_GPLAY_EMAIL:-}" ]]
+    then
+      log_error "\$DECLAROID_GPLAY_AAS_TOKEN_FILE needs \$DECLAROID_GPLAY_EMAIL (the Google account's address)"
+      return 1
+    fi
+  fi
+  if [[ -z "$GPLAY_CLI_HOME" ]]
+  then
+    GPLAY_CLI_HOME="$(mktemp -d)" || return 1
+    register_cleanup_dir "$GPLAY_CLI_HOME"
+  fi
+}
+
+# Python helper that logs gplay-cli in with the master token in a file: the
+# token goes to gplay-cli's interactive prompt through a pty (never an
+# argument or an environment variable, and it is blanked in any output).
+# $1 is the token file, the rest the command.
+GPLAY_LOGIN_PY='
+import fcntl, os, pty, select, struct, sys, termios, time
+tokfile, cmd = sys.argv[1], sys.argv[2:]
+with open(tokfile) as f:
+    token = f.read().strip().encode()
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(cmd[0], cmd)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+out, sent = b"", False
+start = last = time.time()
+while time.time() - start < 120:
+    ready, _, _ = select.select([fd], [], [], 0.2)
+    now = time.time()
+    if ready:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        out += data
+        last = now
+    # The prompt ("... Token:"), else output that went quiet, else 10 s.
+    if not sent and (b"oken:" in out or (out and now - last > 1.5) or now - start > 10):
+        time.sleep(0.2)
+        os.write(fd, token + b"\r")
+        sent = True
+try:
+    _, status = os.waitpid(pid, 0)
+except ChildProcessError:
+    status = 0
+rc = os.waitstatus_to_exitcode(status)
+if rc != 0:
+    sys.stderr.write(out.replace(token, b"***").decode(errors="replace"))
+sys.exit(rc or 0)
+'
+
+# Logs gplay-cli in to $DECLAROID_GPLAY_EMAIL with the master token in
+# $DECLAROID_GPLAY_AAS_TOKEN_FILE; gplay-cli writes the session to
+# $1/.config/gplay-cli/session.json ($1 is its HOME).
+gplay_cli_login() {
+  local home="$1" token_file="${DECLAROID_GPLAY_AAS_TOKEN_FILE:-}" email="${DECLAROID_GPLAY_EMAIL:-}"
+  if [[ -z "$email" ]]
+  then
+    log_error "\$DECLAROID_GPLAY_AAS_TOKEN_FILE needs \$DECLAROID_GPLAY_EMAIL (the Google account's address)"
+    return 1
+  fi
+  if [[ ! -r "$token_file" ]]
+  then
+    log_error "Cannot read \$DECLAROID_GPLAY_AAS_TOKEN_FILE: $token_file"
+    return 1
+  fi
+  log_step "  signing in to Google Play as $email"
+  mkdir -p "$home/.config/gplay-cli"
+  rm -f "$home/.config/gplay-cli/session.json"
+  if ! HOME="$home" NO_COLOR=1 python3 -I -c "$GPLAY_LOGIN_PY" "$token_file" gplay-cli auth login -e "$email" >&2
+  then
+    log_error "gplay-cli could not sign in as $email with \$DECLAROID_GPLAY_AAS_TOKEN_FILE"
+    return 1
+  fi
+  if [[ "$(jq -r '.is_custom // false' "$home/.config/gplay-cli/session.json" 2>/dev/null)" != true ]]
+  then
+    log_error "gplay-cli did not write an account session for $email"
+    return 1
+  fi
+  : > "$home/.logged-in"
+}
+
+# Makes $1/.config/gplay-cli/session.json a usable account session, from
+# what is configured: one already there (an earlier call of this process),
+# else a copy of $DECLAROID_GPLAY_CLI_SESSION, else a login with the master
+# token. gplay-cli ignores a cached session older than 12 hours (and
+# silently falls back to an anonymous one), so created_at is set to now.
+gplay_session_install() {
+  local home="$1" session="${DECLAROID_GPLAY_CLI_SESSION:-}"
+  local file="$home/.config/gplay-cli/session.json" tmp
+  mkdir -p "$home/.config/gplay-cli"
+  if [[ -s "$file" ]]
+  then
+    tmp="$(mktemp "$home/.session.XXXXXX")" || return 1
+    if jq '.created_at = (now | floor)' "$file" > "$tmp" 2>/dev/null
+    then
+      mv -f "$tmp" "$file"
+      return 0
+    fi
+    rm -f "$tmp"
+  fi
+  if [[ -n "$session" ]]
+  then
+    if [[ -r "$session" ]] && jq '.created_at = (now | floor)' "$session" > "$file" 2>/dev/null
+    then
+      if [[ "$(jq -r '.is_custom' "$file")" != true ]]
+      then
+        log_warn "\$DECLAROID_GPLAY_CLI_SESSION is not a Google account session (gplay-cli auth login), it is anonymous"
+      fi
+      return 0
+    fi
+    rm -f "$file"
+    if [[ -z "${DECLAROID_GPLAY_AAS_TOKEN_FILE:-}" ]]
+    then
+      if [[ -r "$session" ]]
+      then
+        log_error "\$DECLAROID_GPLAY_CLI_SESSION is not a valid gplay-cli session file"
+      else
+        log_error "Cannot read \$DECLAROID_GPLAY_CLI_SESSION: $session"
+      fi
+      return 1
+    fi
+    log_warn "\$DECLAROID_GPLAY_CLI_SESSION is unusable, signing in with \$DECLAROID_GPLAY_AAS_TOKEN_FILE instead"
+  fi
+  gplay_cli_login "$home"
+}
+
+# Runs gplay-cli. With an account configured (a session file or a master
+# token, see gplay_account_configured) it runs with a private HOME holding
+# the session (the one prepared by gplay_session_prepare, else a temporary
+# one for this call), so the caller's own gplay-cli session is untouched and
+# credentials are never passed as arguments or logged. A session that was
+# not just made by a login and that gplay-cli rejects is replaced by a fresh
+# login with the master token, once. Without an account gplay-cli runs as it
+# is configured (anonymous by default).
 gplay_cli_run() {
-  local session="${DECLAROID_GPLAY_CLI_SESSION:-}" home rc=0
-  if [[ -z "$session" ]]
+  if ! gplay_account_configured
   then
     NO_COLOR=1 gplay-cli "$@"
     return
   fi
-  if [[ ! -r "$session" ]]
+  local home="$GPLAY_CLI_HOME" own="" rc=0
+  if [[ -z "$home" || ! -d "$home" ]]
   then
-    log_error "Cannot read \$DECLAROID_GPLAY_CLI_SESSION: $session"
-    return 1
+    home="$(mktemp -d)" || return 1
+    own=1
   fi
-  home="$(mktemp -d)" || return 1
-  mkdir -p "$home/.config/gplay-cli"
-  if ! jq '.created_at = (now | floor)' "$session" > "$home/.config/gplay-cli/session.json" 2>/dev/null
+  if ! gplay_session_install "$home"
   then
-    rm -rf "$home"
-    log_error "\$DECLAROID_GPLAY_CLI_SESSION is not a valid gplay-cli session file"
+    [[ -z "$own" ]] || rm -rf "$home"
     return 1
-  fi
-  if [[ "$(jq -r '.is_custom' "$home/.config/gplay-cli/session.json")" != true ]]
-  then
-    log_warn "\$DECLAROID_GPLAY_CLI_SESSION is not a Google account session (gplay-cli auth login), it is anonymous"
   fi
   HOME="$home" NO_COLOR=1 gplay-cli "$@" || rc=$?
-  rm -rf "$home"
+  if [[ $rc -ne 0 && -n "${DECLAROID_GPLAY_AAS_TOKEN_FILE:-}" && ! -e "$home/.logged-in" ]]
+  then
+    # Possibly an expired or revoked session: sign in again, retry once.
+    log_warn "  gplay-cli failed with the existing session, signing in again"
+    rc=0
+    if gplay_cli_login "$home"
+    then
+      HOME="$home" NO_COLOR=1 gplay-cli "$@" || rc=$?
+    else
+      rc=1
+    fi
+  fi
+  [[ -z "$own" ]] || rm -rf "$home"
   return "$rc"
 }
 
@@ -2780,8 +2975,6 @@ gplay_cli_run() {
 # base + splits (their own names), or a single APK named <pkg>.apk. gplay-cli
 # writes a split app into a <pkg>_<version>/ folder (plus an .apks bundle
 # unless --no-bundle) and a single APK as <pkg>_<version>.apk next to it.
-# Sourced by nix/bundle.nix for the fixed-output derivation, so this must
-# stay self-contained (gplay_cli_run and the log helpers only).
 gplay_cli_download() {
   local pkg="$1" dir="$2" version_code="${3:-}" scratch f moved=0
   local -a vargs=()
@@ -2881,44 +3074,50 @@ gplay_current_version_code() {
   return 1
 }
 
-# Downloads version code $2 of $1 the way `apply` does (base + splits +
-# extras, $GPLAY_LOCK_ARCH, with the selected backend) into a temporary directory under $CACHE_ROOT
-# and prints its SRI NAR hash (`nix hash path`), which is what the
-# fixed-output derivation in nix/bundle.nix must produce.
-gplay_nar_hash() {
-  local pkg="$1" version_code="$2" parent tmp hash
-  mkdir -p "$CACHE_ROOT"
-  parent="$(mktemp -d "$CACHE_ROOT/lock.XXXXXX")" || return 1
-  # Named like the fixed-output derivation in nix/bundle.nix, so adding it
-  # to the store below gives exactly that derivation's output path.
-  tmp="$parent/$pkg-$version_code"
-  mkdir "$tmp"
-  local try ok=""
+# Downloads version code $2 of $1 (architecture $3) into the existing,
+# empty directory $4 the way `apply` does (base + splits + extras, with the
+# selected backend), retrying: Google Play throttles bursts of requests.
+gplay_download_retry() {
+  local pkg="$1" version_code="$2" arch="$3" dir="$4" try
   for (( try = 1; try <= GPLAY_LOCK_TRIES; try++ ))
   do
-    log_step "  downloading $pkg $version_code ($GPLAY_LOCK_ARCH)"
-    if gplay_download "$pkg" "$tmp" "$version_code" "$GPLAY_LOCK_ARCH"
+    log_step "  downloading $pkg $version_code ($arch)"
+    if gplay_download "$pkg" "$dir" "$version_code" "$arch"
     then
-      ok=1
-      break
+      return 0
     fi
-    find "$tmp" -mindepth 1 -delete
+    find "$dir" -mindepth 1 -delete
     if (( try < GPLAY_LOCK_TRIES ))
     then
       log_warn "  Download of $pkg $version_code failed (try $try/$GPLAY_LOCK_TRIES), retrying in $(( try * 15 ))s"
       sleep "$(( try * 15 ))"
     fi
   done
-  if [[ -z "$ok" ]]
+  log_error "Failed to download $pkg ($version_code)"
+  return 1
+}
+
+# Downloads version code $2 of $1 ($GPLAY_LOCK_ARCH, with the selected
+# backend) into a temporary directory under $CACHE_ROOT and prints its SRI
+# NAR hash (`nix hash path`), which is what the path `requireFile` in
+# nix/bundle.nix asks for must have.
+gplay_nar_hash() {
+  local pkg="$1" version_code="$2" parent tmp hash
+  mkdir -p "$CACHE_ROOT"
+  parent="$(mktemp -d "$CACHE_ROOT/lock.XXXXXX")" || return 1
+  # Named like the path in nix/bundle.nix, so adding it to the store below
+  # gives exactly that path.
+  tmp="$parent/$pkg-$version_code"
+  mkdir "$tmp"
+  if ! gplay_download_retry "$pkg" "$version_code" "$GPLAY_LOCK_ARCH" "$tmp"
   then
     rm -rf "$parent"
-    log_error "Failed to download $pkg ($version_code)"
     return 1
   fi
   hash="$(nix --extra-experimental-features nix-command hash path "$tmp")" || { rm -rf "$parent"; return 1; }
-  # The download is the bundle's output for this app: keep it in the store,
-  # so building the bundle here (and pushing it to a cache) needs no second
-  # download from Play. Best effort: the hash is what the lock needs.
+  # The download is what the bundle's requireFile asks for: keep it in the
+  # store, so building the bundle here (and pushing it to a cache) needs
+  # nothing else. Best effort: the hash is what the lock needs.
   local stored
   if stored="$(nix-store --add-fixed --recursive sha256 "$tmp" 2>/dev/null)"
   then
@@ -2928,6 +3127,231 @@ gplay_nar_hash() {
   fi
   rm -rf "$parent"
   printf '%s\n' "$hash"
+}
+
+# Prints the store path a Play app has in a bundle: the recursive
+# fixed-output path named <pkg>-<versionCode> with the lock entry's SRI
+# sha256 hash $3 (the same as `nix-store --add-fixed --recursive sha256`
+# makes of a directory with that name, and as requireFile in nix/bundle.nix).
+gplay_store_path() {
+  local pkg="$1" version_code="$2" hash="$3" hex
+  if [[ ! "$hash" =~ ^sha256-[A-Za-z0-9+/]{43}=$ ]]
+  then
+    log_error "$pkg: not an SRI sha256 hash: $hash"
+    return 1
+  fi
+  hex="$(printf '%s' "${hash#sha256-}" | base64 -d | od -An -v -tx1 | tr -d ' \n')" || return 1
+  nix-store --print-fixed-path --recursive sha256 "$hex" "$pkg-$version_code"
+}
+
+# `fetch`: provides the lock entry of the CURRENT_* app that is a Play app
+# ($1 version code, $2 SRI hash, $3 architecture, $4 backend) in the Nix
+# store: valid already, else substituted from the configured binary caches,
+# else downloaded exactly that version code outside Nix, checked against the
+# hash and added. Prints the path of what it added on stdout (nothing if the
+# path was there or substituted); returns 1 when it cannot be provided.
+fetch_gplay_entry() {
+  local version_code="$1" hash="$2" arch="$3" backend="$4"
+  local path
+  path="$(gplay_store_path "$CURRENT_PKG" "$version_code" "$hash")" || return 1
+
+  if nix-store --check-validity "$path" 2>/dev/null
+  then
+    log_skip "  already in the store: $path"
+    return 0
+  fi
+  if nix-store --realise "$path" >/dev/null 2>&1
+  then
+    log_ok "  substituted from a binary cache: $path"
+    return 0
+  fi
+  if [[ -n "$DRY_RUN" ]]
+  then
+    printf '  would download %s %s (%s, %s) as %s\n' "$CURRENT_PKG" "$version_code" "$arch" "$backend" "$path" >&2
+    return 0
+  fi
+
+  local GPLAY_BACKEND="$backend" parent tmp actual stored
+  check_deps "$backend" || return 1
+  mkdir -p "$CACHE_ROOT"
+  parent="$(mktemp -d "$CACHE_ROOT/fetch.XXXXXX")" || return 1
+  tmp="$parent/$CURRENT_PKG-$version_code"
+  mkdir "$tmp"
+  log_step "  not in the store or any cache, downloading with $backend"
+  if ! gplay_download_retry "$CURRENT_PKG" "$version_code" "$arch" "$tmp"
+  then
+    rm -rf "$parent"
+    log_error "  $CURRENT_PKG $version_code: Google Play did not serve it. Play serves the current version reliably; an older version code often fails (or has other files), then it has to come from a binary cache or be fetched while it is still current."
+    return 1
+  fi
+  actual="$(nix --extra-experimental-features nix-command hash path "$tmp")" || { rm -rf "$parent"; return 1; }
+  if [[ "$actual" != "$hash" ]]
+  then
+    rm -rf "$parent"
+    log_error "  $CURRENT_PKG $version_code: the download has the hash $actual, the lock has $hash (Play serves other files than when the lock was made; run declaroid lock again)"
+    return 1
+  fi
+  if ! stored="$(nix-store --add-fixed --recursive sha256 "$tmp")"
+  then
+    rm -rf "$parent"
+    log_error "  could not add $CURRENT_PKG $version_code to the Nix store"
+    return 1
+  fi
+  rm -rf "$parent"
+  if [[ "$stored" != "$path" ]]
+  then
+    log_error "  the store path of the download ($stored) is not the expected $path"
+    return 1
+  fi
+  log_ok "  added $stored"
+  printf '%s\n' "$stored"
+}
+
+# `fetch [LOCKFILE...]`: puts the Google Play apps of lock files into the
+# Nix store (see fetch_gplay_entry), so lib.mkBundle's requireFile for them
+# is satisfied. Without lock files: the lock file of the config (-c, like
+# `lock`; a meta config's leaves each). --push pushes what was added to the
+# binary cache with `niks3 push --stdin`.
+cmd_fetch() {
+  local -a orig_args=("$@") lockfiles=()
+  local config="$DEFAULT_CONFIG" push=""
+  local DRY_RUN=""
+
+  while [[ -n "${1:-}" ]]
+  do
+    case "$1" in
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -c|--config)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        config="$2"
+        shift 2
+        ;;
+      -k|--dry-run|--dryrun)
+        DRY_RUN=1
+        shift
+        ;;
+      --push)
+        push=1
+        shift
+        ;;
+      -*)
+        log_error "Unknown option: $1"
+        usage >&2
+        return 2
+        ;;
+      *)
+        lockfiles+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  check_deps jq nix nix-store base64 od || return 2
+
+  if [[ ${#lockfiles[@]} -eq 0 ]]
+  then
+    local source_config="$config"
+    if ! resolve_or_dispatch_config cmd_fetch "$config" "${orig_args[@]}"
+    then
+      return 2
+    fi
+    if [[ -n "$RESOLVE_CONFIG_META_HANDLED" ]]
+    then
+      return "$RESOLVE_CONFIG_META_RC"
+    fi
+    lockfiles=("$(lock_file_for "$source_config")")
+  fi
+
+  if [[ -n "$push" && -z "$DRY_RUN" ]] && ! command -v niks3 >/dev/null 2>&1
+  then
+    log_warn "--push: niks3 is not on the PATH, nothing will be pushed"
+    push=""
+  fi
+
+  # One row per Play app of every lock file, once per store path.
+  local -a rows=()
+  local file row
+  local -A seen=()
+  for file in "${lockfiles[@]}"
+  do
+    if [[ ! -f "$file" ]]
+    then
+      log_error "Lock file not found: $file (create it with declaroid lock)"
+      return 2
+    fi
+    if [[ "$(jq -r '.version // empty' "$file")" != 1 ]]
+    then
+      log_error "$file: not a declaroid lock file (version 1)"
+      return 2
+    fi
+    while IFS= read -r row
+    do
+      [[ -n "$row" && -z "${seen[$row]:-}" ]] || continue
+      seen[$row]=1
+      rows+=("$row")
+    done < <(jq -r --arg sep "$ROW_SEP" '.apps | to_entries[] | select(.value.store == "gplay")
+      | [.key, .value.versionCode, .value.hash, (.value.arch // "arm64"), (.value.backend // "gplaydl")]
+      | map(tostring) | join($sep)' "$file")
+  done
+
+  if [[ ${#rows[@]} -eq 0 ]]
+  then
+    log_ok "No Google Play apps in ${lockfiles[*]}, nothing to fetch"
+    return 0
+  fi
+
+  local backend CURRENT_PKG vc hash arch index=0 failures=0 provided=0 out
+  local -a added=() failed=()
+  # In this shell, not in fetch_gplay_entry's subshell: the session's
+  # private HOME is shared by all the downloads.
+  gplay_session_prepare || return 1
+  for row in "${rows[@]}"
+  do
+    IFS="$ROW_SEP" read -r CURRENT_PKG vc hash arch backend <<< "$row"
+    index=$((index + 1))
+    log_step "[$index/${#rows[@]}] $CURRENT_PKG-$vc ($CURRENT_PKG)"
+    case "$backend" in
+      gplaydl|gplay-cli)
+        ;;
+      *)
+        log_error "  unsupported Google Play backend $backend"
+        failed+=("$CURRENT_PKG $vc")
+        continue
+        ;;
+    esac
+    if out="$(fetch_gplay_entry "$vc" "$hash" "$arch" "$backend")"
+    then
+      provided=$((provided + 1))
+      [[ -z "$out" ]] || added+=("$out")
+    else
+      failed+=("$CURRENT_PKG $vc")
+    fi
+  done
+  failures=${#failed[@]}
+
+  if [[ -n "$push" && ${#added[@]} -gt 0 ]]
+  then
+    log_step "Pushing ${#added[@]} path(s) with niks3"
+    if printf '%s\n' "${added[@]}" | niks3 push --stdin
+    then
+      log_ok "Pushed ${#added[@]} path(s)"
+    else
+      log_error "niks3 push failed"
+      failures=$((failures + 1))
+    fi
+  fi
+
+  if [[ ${#failed[@]} -gt 0 ]]
+  then
+    log_error "Could not provide ${#failed[@]} of ${#rows[@]} Google Play app(s):"
+    printf '  %s\n' "${failed[@]}" >&2
+  else
+    log_ok "$provided Google Play app(s) in the Nix store"
+  fi
+  [[ $failures -eq 0 ]]
 }
 
 # Prints the lock entry (one JSON object) of the CURRENT_* app: store, url,
@@ -7635,8 +8059,11 @@ main() {
     add)
       cmd_add "$@"
       ;;
-    download|dl|fetch)
+    download|dl)
       cmd_download "$@"
+      ;;
+    fetch)
+      cmd_fetch "$@"
       ;;
     generate-config|dump)
       cmd_generate_config "$@"

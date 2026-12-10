@@ -35,9 +35,11 @@ is not declared.
   [Root modules and Xposed](docs/root-modules.md).
 - **Obtainium tracking**: registers GitHub apps in Obtainium so they keep
   updating. See [Obtainium](docs/obtainium.md).
-- **Nix bundles**: `declaroid lock` pins non-Play APKs to a URL and sha256;
-  the flake's `lib.mkBundle` builds them as fixed-output derivations that
-  `apply` installs from. See [Nix bundles](docs/nix-bundles.md).
+- **Nix bundles**: `declaroid lock` pins APKs to a URL and sha256 (Play
+  apps to a version code and NAR hash); the flake's `lib.mkBundle` builds
+  them with `fetchurl`, and `requireFile` for Play apps, which
+  `declaroid fetch` adds to the store outside Nix. `apply` installs from the
+  bundle. See [Nix bundles](docs/nix-bundles.md).
 - **Search, add, download**: find a package id across stores, append it to
   the config or save its APK. See
   [Search, add and download](docs/search.md).
