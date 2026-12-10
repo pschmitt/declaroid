@@ -1,0 +1,19 @@
+apps:
+  - name: Enable Screenshot
+    pkg: io.github.lsposed.disableflagsecure
+    xposed:
+      scope: [system, com.android.systemui]
+  - name: Enable only
+    pkg: org.example.enableonly
+    xposed: {}
+  - name: Disabled module
+    pkg: org.example.off
+    xposed:
+      enabled: false
+      scope: [com.example.app/10]
+  - name: Not installed
+    pkg: org.example.missing
+    xposed:
+      scope: []
+  - name: Plain app
+    pkg: org.example.plain

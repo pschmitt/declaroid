@@ -3075,6 +3075,160 @@ run_meta_config() {
   return "$overall_rc"
 }
 
+# The command-line client of the Vector (LSPosed) daemon, shipped by its
+# root module (zygisk_vector). It reads and writes the framework's own
+# module database, so declaroid never touches that database directly.
+XPOSED_CLI=/data/adb/lspd/cli
+
+# Emits one row per app with an `xposed:` key: pkg, whether the module should
+# be enabled (anything but an explicit `xposed.enabled: false`, compared
+# directly, not with `//` -- see AGENTS.md), whether `xposed.scope` is given
+# at all (an absent scope is left alone; an empty list clears it), and the
+# scope entries as pkg/USER (user 0 when omitted), sorted and space-separated
+# so they compare directly against xposed_current_scope's output.
+xposed_rows() {
+  local config="$1"
+
+  yq -r '.apps[] | select(.xposed != null) |
+    [.pkg, ((.xposed.enabled == false) | not), (.xposed.scope != null),
+     ((.xposed.scope // []) | with(.[] | select(test("/") | not); . = . + "/0") | sort | join(" "))] |
+    join("'"$ROW_SEP"'")' "$config"
+}
+
+# Runs the Vector CLI with --json as root. app_process is slow to start on
+# older devices, hence the longer timeout.
+xposed_cli() {
+  local device="$1"
+  shift
+  local quoted="" arg
+  for arg in "$@"
+  do
+    quoted+=" '$(shell_escape_single_quoted "$arg")'"
+  done
+  run_root_shell "$device" "$XPOSED_CLI --json$quoted" 60
+}
+
+# Prints "PKG STATUS" for every module Vector knows (STATUS: enabled or
+# disabled).
+xposed_module_states() {
+  local device="$1"
+  local json
+  json="$(xposed_cli "$device" modules ls)" || return 1
+  [[ "$(yq -p json -r '.success' <<< "$json")" == true ]] || return 1
+  yq -p json -r '.data[] | .PACKAGE + " " + .STATUS' <<< "$json"
+}
+
+# Prints a module's current scope in xposed_rows' format.
+xposed_current_scope() {
+  local device="$1"
+  local pkg="$2"
+  local json
+  json="$(xposed_cli "$device" scope ls "$pkg")" || return 1
+  [[ "$(yq -p json -r '.success' <<< "$json")" == true ]] || return 1
+  yq -p json -r '[.data[] | .APP_PACKAGE + "/" + (.USER_ID | tostring)] | sort | join(" ")' <<< "$json"
+}
+
+# Runs a changing Vector CLI command and checks that it reported success.
+xposed_change() {
+  local device="$1"
+  shift
+  local json
+  json="$(xposed_cli "$device" "$@")" || return 1
+  [[ "$(yq -p json -r '.success' <<< "$json")" == true ]]
+}
+
+# Converges the `xposed:` settings of the configured apps on $device: enables
+# or disables each module and sets its scope, through the Vector CLI. Apps
+# that Vector does not list as a module (not installed yet, or not an Xposed
+# module) are reported and skipped; the next apply picks them up. Every
+# change counts toward MODULES_CHANGED_COUNT: scopes like `system` only take
+# effect after a reboot.
+sync_xposed_modules() {
+  local config="$1"
+  local device="$2"
+  local -a rows
+  mapfile -t rows < <(xposed_rows "$config")
+  [[ ${#rows[@]} -eq 0 || -z "${rows[0]}" ]] && return 0
+
+  if [[ -z "$(run_root_shell "$device" "[ -x $XPOSED_CLI ] && echo yes")" ]]
+  then
+    log_warn "No Vector/LSPosed CLI ($XPOSED_CLI) on $device, skipping xposed: settings"
+    return 0
+  fi
+
+  local states
+  if ! states="$(xposed_module_states "$device")"
+  then
+    log_error "Cannot list Xposed modules on $device"
+    return 1
+  fi
+
+  local row pkg want_enabled has_scope want_scope status current action failures=0
+  local -a scope_args
+  for row in "${rows[@]}"
+  do
+    IFS="$ROW_SEP" read -r pkg want_enabled has_scope want_scope <<< "$row"
+    [[ -z "$pkg" ]] && continue
+
+    status="$(awk -v p="$pkg" '$1 == p { print $2 }' <<< "$states")"
+    if [[ -z "$status" ]]
+    then
+      log_warn "$pkg is not an Xposed module known to Vector on $device (not installed yet?), skipping its xposed: settings"
+      continue
+    fi
+
+    if [[ "$want_enabled" == true && "$status" != enabled ]] \
+      || [[ "$want_enabled" != true && "$status" == enabled ]]
+    then
+      action=enable
+      [[ "$want_enabled" == true ]] || action=disable
+      log_step "Xposed: ${action} $pkg"
+      if [[ -n "$DRY_RUN" ]]
+      then
+        printf '  would %s Xposed module %s\n' "$action" "$pkg"
+      elif xposed_change "$device" modules "$action" "$pkg" \
+        && [[ "$(xposed_module_states "$device" | awk -v p="$pkg" '$1 == p { print $2 }')" == "${action}d" ]]
+      then
+        log_ok "Xposed module $pkg ${action}d"
+        MODULES_CHANGED_COUNT=$((MODULES_CHANGED_COUNT + 1))
+      else
+        log_error "Failed to $action Xposed module $pkg"
+        failures=$((failures + 1))
+        continue
+      fi
+    fi
+
+    [[ "$has_scope" == true ]] || continue
+    if ! current="$(xposed_current_scope "$device" "$pkg")"
+    then
+      log_error "Cannot read the scope of Xposed module $pkg"
+      failures=$((failures + 1))
+      continue
+    fi
+    [[ "$current" == "$want_scope" ]] && continue
+
+    log_step "Xposed: scope of $pkg: [${current}] -> [${want_scope}]"
+    if [[ -n "$DRY_RUN" ]]
+    then
+      printf '  would set the scope of Xposed module %s to: %s\n' "$pkg" "${want_scope:-(empty)}"
+      continue
+    fi
+    scope_args=()
+    [[ -n "$want_scope" ]] && read -r -a scope_args <<< "$want_scope"
+    if xposed_change "$device" scope set "$pkg" "${scope_args[@]}" \
+      && [[ "$(xposed_current_scope "$device" "$pkg")" == "$want_scope" ]]
+    then
+      log_ok "Scope of Xposed module $pkg set"
+      MODULES_CHANGED_COUNT=$((MODULES_CHANGED_COUNT + 1))
+    else
+      log_error "Failed to set the scope of Xposed module $pkg"
+      failures=$((failures + 1))
+    fi
+  done
+
+  [[ $failures -eq 0 ]]
+}
+
 # Emits the configured apps as one row per app: name, pkg, store (defaulted),
 # repo, asset (defaulted), path, profile (defaulted), url, sha256, state.installed
 # (defaulted "true"), state.disabled (defaulted "false") -- joined with
@@ -3715,6 +3869,20 @@ cmd_apply() {
             overall_rc=1
           fi
         done
+      fi
+    fi
+
+    # Xposed module state and scopes, after the apps themselves are
+    # installed: Vector only lists a module once its app is on the device.
+    # Needs root like modules: do, but not a module framework CLI.
+    if [[ -n "$proceed" && -n "$(xposed_rows "$device_config")" ]]
+    then
+      if [[ "$(yq -r '.root.enabled == false' "$device_config")" == true ]]
+      then
+        log_ok "Root disabled for $DEVICE_SERIAL, skipping xposed: settings"
+      elif ! sync_xposed_modules "$device_config" "$DEVICE_SERIAL"
+      then
+        overall_rc=1
       fi
     fi
 

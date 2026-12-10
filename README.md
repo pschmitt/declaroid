@@ -633,6 +633,34 @@ OK All modules processed successfully
 WRN 1 module(s) changed -- reboot the device(s) for changes to take effect
 ```
 
+### `xposed:` -- Xposed module state and scope (Vector/LSPosed)
+
+An app that is an Xposed module can declare whether it's enabled and which
+apps it hooks. `apply` converges both through the CLI of the
+[Vector](https://github.com/JingMatrix/Vector) framework (LSPosed's
+successor, installed as the `zygisk_vector` root module), as root:
+
+```yaml
+apps:
+  - name: "Enable Screenshot"
+    pkg: io.github.lsposed.disableflagsecure
+    store: github
+    repo: LSPosed/DisableFlagSecure
+    xposed:
+      scope: [system, com.android.systemui]   # pkg or pkg/USER (default 0)
+```
+
+- `xposed:` enables the module; `xposed.enabled: false` disables it.
+- `xposed.scope` replaces the module's whole scope with this list (`system`
+  is the System Framework); `[]` clears it. Without `scope:` the scope is
+  left alone.
+- Changes are made only where the device differs, and count like module
+  changes: a reboot applies them (`--reboot`, or the reminder at the end).
+- An app Vector doesn't list as a module yet (just installed, or not a
+  module) is reported and skipped; the next `apply` picks it up.
+- Without root (`root.enabled: false`) or without Vector's CLI
+  (`/data/adb/lspd/cli`), `xposed:` settings are skipped with a warning.
+
 ### `obtainium:` -- tracking repos in the Obtainium app
 
 [Obtainium](https://github.com/ImranR98/Obtainium) tracks apps installed from
