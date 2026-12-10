@@ -178,14 +178,16 @@ ${C_BOLD}Commands:${C_RESET}
   ${C_CYAN}diff${C_RESET}        Show which configured apps are installed vs missing, no changes made
               (--full also lists device apps that aren't in the config)
   ${C_CYAN}lock${C_RESET}        Pin the config's github/url/fdroid/izzyondroid apps to a URL
-              and sha256, and gplay apps to a version code and NAR hash,
-              in CONFIG.lock.json, for Nix (lib.mkBundle) to fetch; local
-              apps are not locked (-o FILE elsewhere)
+              and sha256, gplay apps to a version code and NAR hash, and a
+              single local APK file to its hash, in CONFIG.lock.json, for
+              Nix (lib.mkBundle); every pinned APK is also added to the
+              Nix store (-o FILE elsewhere)
   ${C_CYAN}fetch${C_RESET} [LOCKFILE...]
-              Put the Google Play apps of lock files (default: the config's
-              lock file) into the Nix store, for lib.mkBundle: substituted
-              from a binary cache, else downloaded at exactly the locked
-              version code, outside Nix (--push: then niks3 push --stdin)
+              Put every app of lock files (default: the config's lock file)
+              into the Nix store, for lib.mkBundle: substituted from a binary
+              cache, else got outside Nix (a Play app at exactly the locked
+              version code, a URL, or the local file) and hash-checked
+              (--push: then niks3 push --stdin of every path of the lock)
   ${C_CYAN}modules${C_RESET}     Show configured root modules (APatch APModules/Magisk modules)
               vs what's actually on the device, read-only, no changes made
               (--full also lists device modules that aren't in the config;
@@ -222,7 +224,7 @@ ${C_BOLD}Options:${C_RESET}
                           default: \$DECLAROID_BUNDLE)
                           (gplay only for download -- fdroid/izzyondroid cache on
                           fdroidcl's own terms, outside declaroid's control)
-      ${C_YELLOW}--push${C_RESET}              (fetch only) Push the paths fetch added to the binary cache with
+      ${C_YELLOW}--push${C_RESET}              (fetch only) Push every path of the lock to the binary cache with
                           \`niks3 push --stdin\` (warns if niks3 is not on the PATH)
       ${C_YELLOW}--enforce${C_RESET}           (apply only) Also uninstall device apps that aren't in the config
                           (prompts once per device; see -y below)
@@ -3129,18 +3131,94 @@ gplay_nar_hash() {
   printf '%s\n' "$hash"
 }
 
+# Converts between a sha256 in hex and in SRI form (sha256-<base64>).
+sri_to_hex() {
+  local hash="$1"
+  if [[ ! "$hash" =~ ^sha256-[A-Za-z0-9+/]{43}=$ ]]
+  then
+    log_error "Not an SRI sha256 hash: $hash"
+    return 1
+  fi
+  printf '%s' "${hash#sha256-}" | base64 -d | od -An -v -tx1 | tr -d ' \n'
+}
+
+hex_to_sri() {
+  local hex="$1" i
+  for (( i = 0; i < ${#hex}; i += 2 ))
+  do
+    # shellcheck disable=SC2059 # the \x escape is the point
+    printf "\\x${hex:i:2}"
+  done | base64 | sed 's/^/sha256-/'
+}
+
+# Prints the store path of an APK file named $1 with the sha256 (hex) $2:
+# what `nix-store --add-fixed sha256 <that file>` makes, and so what the
+# fixed-output fetchurl (or requireFile) of nix/bundle.nix for it is.
+flat_store_path() {
+  local name="$1" hex="$2"
+  if [[ ! "$hex" =~ ^[0-9a-f]{64}$ ]]
+  then
+    log_error "$name: not a hex sha256: $hex"
+    return 1
+  fi
+  nix-store --print-fixed-path sha256 "$hex" "$name"
+}
+
+# Adds the APK of $1 to the Nix store as <pkg>.apk (the path nix/bundle.nix
+# has for it) unless it is there: from the file $4 if given, else from the
+# URL $3. The file must have the sha256 (hex) $2. `lock` does this for
+# every APK it pins, so Nix never has to download it again (and a URL whose
+# file changes later, like a rolling "latest" release, is no problem), and
+# `fetch --push` can put it in a binary cache.
+lock_cache_apk() {
+  local pkg="$1" hex="$2" url="$3" file="${4:-}" name store_path tmp actual stored
+  name="$pkg.apk"
+  if ! command -v nix-store >/dev/null 2>&1
+  then
+    log_warn "  nix-store not found, not adding $name to the Nix store"
+    return 1
+  fi
+  store_path="$(flat_store_path "$name" "$hex")" || return 1
+  if nix-store --check-validity "$store_path" 2>/dev/null
+  then
+    log_skip "  already in the store: $store_path"
+    return 0
+  fi
+  mkdir -p "$CACHE_ROOT"
+  tmp="$(mktemp -d "$CACHE_ROOT/lock.XXXXXX")" || return 1
+  if [[ -n "$file" && -f "$file" ]]
+  then
+    cp -- "$file" "$tmp/$name"
+  elif ! curl --fail --silent --show-error --location --output "$tmp/$name" "$url"
+  then
+    rm -rf "$tmp"
+    log_error "  Failed to download $url"
+    return 1
+  fi
+  actual="$(sha256sum "$tmp/$name" | cut -d' ' -f1)"
+  if [[ "$actual" != "$hex" ]]
+  then
+    rm -rf "$tmp"
+    log_error "  $name has the sha256 $actual, not the pinned $hex"
+    return 1
+  fi
+  if ! stored="$(nix-store --add-fixed sha256 "$tmp/$name")"
+  then
+    rm -rf "$tmp"
+    log_error "  could not add $name to the Nix store"
+    return 1
+  fi
+  rm -rf "$tmp"
+  log_step "  stored as $stored"
+}
+
 # Prints the store path a Play app has in a bundle: the recursive
 # fixed-output path named <pkg>-<versionCode> with the lock entry's SRI
 # sha256 hash $3 (the same as `nix-store --add-fixed --recursive sha256`
 # makes of a directory with that name, and as requireFile in nix/bundle.nix).
 gplay_store_path() {
   local pkg="$1" version_code="$2" hash="$3" hex
-  if [[ ! "$hash" =~ ^sha256-[A-Za-z0-9+/]{43}=$ ]]
-  then
-    log_error "$pkg: not an SRI sha256 hash: $hash"
-    return 1
-  fi
-  hex="$(printf '%s' "${hash#sha256-}" | base64 -d | od -An -v -tx1 | tr -d ' \n')" || return 1
+  hex="$(sri_to_hex "$hash")" || return 1
   nix-store --print-fixed-path --recursive sha256 "$hex" "$pkg-$version_code"
 }
 
@@ -3148,8 +3226,8 @@ gplay_store_path() {
 # ($1 version code, $2 SRI hash, $3 architecture, $4 backend) in the Nix
 # store: valid already, else substituted from the configured binary caches,
 # else downloaded exactly that version code outside Nix, checked against the
-# hash and added. Prints the path of what it added on stdout (nothing if the
-# path was there or substituted); returns 1 when it cannot be provided.
+# hash and added. Prints the store path on stdout once it is there (nothing
+# for a dry run); returns 1 when it cannot be provided.
 fetch_gplay_entry() {
   local version_code="$1" hash="$2" arch="$3" backend="$4"
   local path
@@ -3158,11 +3236,13 @@ fetch_gplay_entry() {
   if nix-store --check-validity "$path" 2>/dev/null
   then
     log_skip "  already in the store: $path"
+    printf '%s\n' "$path"
     return 0
   fi
   if nix-store --realise "$path" >/dev/null 2>&1
   then
     log_ok "  substituted from a binary cache: $path"
+    printf '%s\n' "$path"
     return 0
   fi
   if [[ -n "$DRY_RUN" ]]
@@ -3207,11 +3287,90 @@ fetch_gplay_entry() {
   printf '%s\n' "$stored"
 }
 
-# `fetch [LOCKFILE...]`: puts the Google Play apps of lock files into the
-# Nix store (see fetch_gplay_entry), so lib.mkBundle's requireFile for them
-# is satisfied. Without lock files: the lock file of the config (-c, like
-# `lock`; a meta config's leaves each). --push pushes what was added to the
-# binary cache with `niks3 push --stdin`.
+# `fetch` for an app pinned as one APK file named <pkg>.apk ($1: its sha256
+# in hex): a URL entry ($2 is the URL) or a local file ($3 is its path as
+# configured). Valid in the store already, else substituted, else downloaded
+# from the URL (or copied from the file) and added when it still has the
+# pinned hash. Prints the store path once it is there.
+fetch_flat_entry() {
+  local hex="$1" url="$2" file="${3:-}" name="$CURRENT_PKG.apk"
+  local path parent tmp actual stored
+  path="$(flat_store_path "$name" "$hex")" || return 1
+
+  if nix-store --check-validity "$path" 2>/dev/null
+  then
+    log_skip "  already in the store: $path"
+    printf '%s\n' "$path"
+    return 0
+  fi
+  if nix-store --realise "$path" >/dev/null 2>&1
+  then
+    log_ok "  substituted from a binary cache: $path"
+    printf '%s\n' "$path"
+    return 0
+  fi
+  file="${file/#\~/$HOME}"
+  if [[ -n "$DRY_RUN" ]]
+  then
+    printf '  would add %s as %s (from %s)\n' "$name" "$path" "${url:-$file}" >&2
+    return 0
+  fi
+
+  mkdir -p "$CACHE_ROOT"
+  parent="$(mktemp -d "$CACHE_ROOT/fetch.XXXXXX")" || return 1
+  tmp="$parent/$name"
+  if [[ -n "$url" ]]
+  then
+    log_step "  not in the store or any cache, downloading $url"
+    if ! curl --fail --silent --show-error --location --retry 3 --output "$tmp" "$url"
+    then
+      rm -rf "$parent"
+      log_error "  Failed to download $url"
+      return 1
+    fi
+  elif [[ -n "$file" && -f "$file" ]]
+  then
+    log_step "  not in the store or any cache, adding $file"
+    cp -- "$file" "$tmp"
+  else
+    rm -rf "$parent"
+    log_error "  $name is not in the store or any binary cache, and its file ${file:+($file) }is not here. Put the APK there and run declaroid fetch again, or run declaroid fetch on a machine that has it (with --push)."
+    return 1
+  fi
+  actual="$(sha256sum "$tmp" | cut -d' ' -f1)"
+  if [[ "$actual" != "$hex" ]]
+  then
+    rm -rf "$parent"
+    if [[ -n "$url" ]]
+    then
+      log_error "  $name: $url now has the sha256 $actual, the lock has $hex. Upstream changed; re-run declaroid lock."
+    else
+      log_error "  $name: $file has the sha256 $actual, the lock has $hex. The file changed; re-run declaroid lock."
+    fi
+    return 1
+  fi
+  if ! stored="$(nix-store --add-fixed sha256 "$tmp")"
+  then
+    rm -rf "$parent"
+    log_error "  could not add $name to the Nix store"
+    return 1
+  fi
+  rm -rf "$parent"
+  if [[ "$stored" != "$path" ]]
+  then
+    log_error "  the store path of the download ($stored) is not the expected $path"
+    return 1
+  fi
+  log_ok "  added $stored"
+  printf '%s\n' "$stored"
+}
+
+# `fetch [LOCKFILE...]`: puts every app of lock files into the Nix store
+# (Google Play apps: fetch_gplay_entry; APKs with a URL and local files:
+# fetch_flat_entry), so the bundle of lib.mkBundle builds without a
+# download. Without lock files: the lock file of the config (-c, like
+# `lock`; a meta config's leaves each). --push pushes every path of the
+# lock to the binary cache with `niks3 push --stdin`.
 cmd_fetch() {
   local -a orig_args=("$@") lockfiles=()
   local config="$DEFAULT_CONFIG" push=""
@@ -3271,7 +3430,8 @@ cmd_fetch() {
     push=""
   fi
 
-  # One row per Play app of every lock file, once per store path.
+  # One row per pinned app of every lock file (Play apps, APKs with a URL,
+  # local files), once per store path.
   local -a rows=()
   local file row
   local -A seen=()
@@ -3292,52 +3452,68 @@ cmd_fetch() {
       [[ -n "$row" && -z "${seen[$row]:-}" ]] || continue
       seen[$row]=1
       rows+=("$row")
-    done < <(jq -r --arg sep "$ROW_SEP" '.apps | to_entries[] | select(.value.store == "gplay")
-      | [.key, .value.versionCode, .value.hash, (.value.arch // "arm64"), (.value.backend // "gplaydl")]
+    done < <(jq -r --arg sep "$ROW_SEP" '.apps | to_entries[] | .value as $e
+      | (if $e.store == "gplay" then "gplay"
+         elif $e.store == "local" then "local"
+         elif $e.url and $e.sha256 then "url" else empty end) as $kind
+      | [$kind, .key, ($e.versionCode // ""), ($e.hash // $e.sha256 // ""), ($e.arch // "arm64"),
+         ($e.backend // "gplaydl"), ($e.url // ""), ($e.path // "")]
       | map(tostring) | join($sep)' "$file")
   done
 
   if [[ ${#rows[@]} -eq 0 ]]
   then
-    log_ok "No Google Play apps in ${lockfiles[*]}, nothing to fetch"
+    log_ok "No pinned apps in ${lockfiles[*]}, nothing to fetch"
     return 0
   fi
 
-  local backend CURRENT_PKG vc hash arch index=0 failures=0 provided=0 out
-  local -a added=() failed=()
-  # In this shell, not in fetch_gplay_entry's subshell: the session's
-  # private HOME is shared by all the downloads.
+  local kind backend CURRENT_PKG vc hash arch url path name index=0 provided=0 out hex
+  local -a paths=() failed=()
+  # In this shell, not in the fetch functions' subshell: the Google Play
+  # session's private HOME is shared by all the downloads.
   gplay_session_prepare || return 1
   for row in "${rows[@]}"
   do
-    IFS="$ROW_SEP" read -r CURRENT_PKG vc hash arch backend <<< "$row"
+    IFS="$ROW_SEP" read -r kind CURRENT_PKG vc hash arch backend url path <<< "$row"
     index=$((index + 1))
-    log_step "[$index/${#rows[@]}] $CURRENT_PKG-$vc ($CURRENT_PKG)"
-    case "$backend" in
-      gplaydl|gplay-cli)
+    name="$CURRENT_PKG.apk"
+    [[ "$kind" != gplay ]] || name="$CURRENT_PKG-$vc"
+    log_step "[$index/${#rows[@]}] $name ($CURRENT_PKG)"
+    out=""
+    case "$kind" in
+      gplay)
+        case "$backend" in
+          gplaydl|gplay-cli)
+            ;;
+          *)
+            log_error "  unsupported Google Play backend $backend"
+            failed+=("$name")
+            continue
+            ;;
+        esac
+        out="$(fetch_gplay_entry "$vc" "$hash" "$arch" "$backend")" || { failed+=("$name"); continue; }
         ;;
-      *)
-        log_error "  unsupported Google Play backend $backend"
-        failed+=("$CURRENT_PKG $vc")
-        continue
+      url)
+        out="$(fetch_flat_entry "$hash" "$url" "")" || { failed+=("$name"); continue; }
+        ;;
+      local)
+        hex="$(sri_to_hex "$hash")" || { failed+=("$name"); continue; }
+        out="$(fetch_flat_entry "$hex" "" "$path")" || { failed+=("$name"); continue; }
         ;;
     esac
-    if out="$(fetch_gplay_entry "$vc" "$hash" "$arch" "$backend")"
-    then
-      provided=$((provided + 1))
-      [[ -z "$out" ]] || added+=("$out")
-    else
-      failed+=("$CURRENT_PKG $vc")
-    fi
+    provided=$((provided + 1))
+    [[ -z "$out" ]] || paths+=("$out")
   done
-  failures=${#failed[@]}
+  local failures=${#failed[@]}
 
-  if [[ -n "$push" && ${#added[@]} -gt 0 ]]
+  # Every path of the lock, not just the added ones: the cache keeps what
+  # it has, and what a machine substituted may be missing from another one.
+  if [[ -n "$push" && ${#paths[@]} -gt 0 ]]
   then
-    log_step "Pushing ${#added[@]} path(s) with niks3"
-    if printf '%s\n' "${added[@]}" | niks3 push --stdin
+    log_step "Pushing ${#paths[@]} path(s) with niks3"
+    if printf '%s\n' "${paths[@]}" | niks3 push --stdin
     then
-      log_ok "Pushed ${#added[@]} path(s)"
+      log_ok "Pushed ${#paths[@]} path(s)"
     else
       log_error "niks3 push failed"
       failures=$((failures + 1))
@@ -3346,18 +3522,20 @@ cmd_fetch() {
 
   if [[ ${#failed[@]} -gt 0 ]]
   then
-    log_error "Could not provide ${#failed[@]} of ${#rows[@]} Google Play app(s):"
+    log_error "Could not provide ${#failed[@]} of ${#rows[@]} app(s):"
     printf '  %s\n' "${failed[@]}" >&2
   else
-    log_ok "$provided Google Play app(s) in the Nix store"
+    log_ok "$provided app(s) in the Nix store"
   fi
   [[ $failures -eq 0 ]]
 }
 
 # Prints the lock entry (one JSON object) of the CURRENT_* app: store, url,
 # sha256 and optionally version; for gplay store, versionCode, arch, the
-# SRI NAR hash of the download directory and, unless gplaydl, the backend. Returns 3 for stores
-# that are not locked: local already names a file. F-Droid/IzzyOnDroid
+# SRI NAR hash of the download directory and, unless gplaydl, the backend;
+# for local, the SRI hash of the file and its path. Every APK it pins is
+# added to the Nix store as <pkg>.apk (lock_cache_apk). Returns 3 for what
+# is not locked (a local glob or directory). F-Droid/IzzyOnDroid
 # entries come from fdroidcl's own download: its file name is the repo's
 # apkName, so the URL is the repo's plus that name. A gplay app whose
 # version code and arch are unchanged since $LOCK_PREVIOUS is not
@@ -3461,6 +3639,40 @@ lock_entry() {
       url="$repo_url/$(basename -- "$path")"
       sha256="$(sha256sum "$path" | cut -d' ' -f1)"
       ;;
+    local)
+      # A single local APK file is pinned by its hash and added to the
+      # store, for a requireFile in the bundle; a glob or a directory
+      # (splits) cannot be.
+      local file="${CURRENT_PATH/#\~/$HOME}" prev_entry
+      if [[ -z "$file" || -d "$file" || "$file" == *[\*\?\[]* ]]
+      then
+        return 3
+      fi
+      if [[ ! -f "$file" ]]
+      then
+        # The file lives on another machine: keep what was locked there.
+        prev_entry="$(jq -c --arg p "$CURRENT_PKG" 'select(.[$p].store == "local") | .[$p]' <<< "${LOCK_PREVIOUS:-}" 2>/dev/null || true)"
+        if [[ -n "$prev_entry" ]]
+        then
+          log_warn "  $file does not exist here, keeping the entry of the last lock"
+          printf '%s\n' "$prev_entry"
+          return 0
+        fi
+        log_error "$CURRENT_PKG: $file does not exist"
+        return 1
+      fi
+      sha256="$(sha256sum "$file" | cut -d' ' -f1)"
+      if [[ -n "$CURRENT_SHA256" && "${CURRENT_SHA256,,}" != "$sha256" ]]
+      then
+        log_error "$CURRENT_PKG: $file has the sha256 $sha256, not the configured $CURRENT_SHA256"
+        return 1
+      fi
+      lock_cache_apk "$CURRENT_PKG" "$sha256" "" "$file" || return 1
+      # "path" as written in the config, so `fetch` can find the file again.
+      jq -cn --arg hash "$(hex_to_sri "$sha256")" --arg path "$CURRENT_PATH" \
+        '{store: "local", hash: $hash, path: $path}'
+      return 0
+      ;;
     *)
       return 3
       ;;
@@ -3471,6 +3683,11 @@ lock_entry() {
     log_error "$CURRENT_PKG: no usable sha256 for $url"
     return 1
   fi
+
+  # Into the store under the name of the bundle's fetchurl: Nix then has the
+  # file even when the URL serves another one later (a rolling release).
+  lock_cache_apk "$CURRENT_PKG" "$sha256" "$url" "${path:-}" \
+    || log_warn "  $CURRENT_PKG is not in the Nix store, run declaroid fetch to add it"
 
   jq -cn --arg store "$CURRENT_STORE" --arg url "$url" --arg sha256 "$sha256" --arg version "$version" \
     '{store: $store, url: $url, sha256: $sha256} + (if $version == "" then {} else {version: $version} end)'
@@ -3553,7 +3770,7 @@ cmd_lock() {
     entry="$(lock_entry)" || rc=$?
     if [[ $rc -eq 3 ]]
     then
-      log_skip "  not locked: ${CURRENT_STORE:-gplay} apps cannot be fetched by Nix"
+      log_skip "  not locked: ${CURRENT_STORE:-gplay} apps cannot be fetched by Nix (a local app needs one APK file as its path)"
       continue
     elif [[ $rc -ne 0 ]]
     then

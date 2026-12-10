@@ -23,7 +23,36 @@ let
       echo "${pkg}: $expected"
     '') bundle.playApps
   );
+  # The flat ones: a fetchurl (hex sha256) or, for a local file, a
+  # requireFile; both are what `nix-store --add-fixed sha256 <file named
+  # <pkg>.apk>` makes.
+  flatChecks = lib.concatStringsSep "\n" (
+    lib.mapAttrsToList (
+      file: drv:
+      let
+        app = lock.apps.${lib.removeSuffix ".apk" file};
+        hex =
+          app.sha256 or (builtins.convertHash {
+            inherit (app) hash;
+            toHashFormat = "base16";
+          });
+      in
+      ''
+        expected=$(nix-store --print-fixed-path sha256 ${hex} ${file})
+        [ "$expected" = ${builtins.unsafeDiscardStringContext drv.outPath} ] || {
+          echo "${file}: the bundle has ${builtins.unsafeDiscardStringContext drv.outPath}, add-fixed makes $expected" >&2
+          exit 1
+        }
+        echo "${file}: $expected"
+      ''
+    ) bundle.apkApps
+  );
 in
+assert
+  lib.attrNames bundle.apkApps == [
+    "org.example.file.apk"
+    "org.example.gh.apk"
+  ];
 assert
   lib.attrNames bundle.playApps == [
     "com.example.cli"
@@ -32,5 +61,6 @@ assert
 pkgs.runCommand "declaroid-bundle-requirefile" { nativeBuildInputs = [ pkgs.nix ]; } ''
   export NIX_STATE_DIR=$TMPDIR/state NIX_LOG_DIR=$TMPDIR/log HOME=$TMPDIR
   ${checks}
+  ${flatChecks}
   touch "$out"
 ''

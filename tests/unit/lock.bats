@@ -31,6 +31,10 @@ setup() {
   # shellcheck disable=SC2329
   gplay_nar_hash() { printf '%s %s\n' "$1" "$2" >> "$BATS_TEST_TMPDIR/hashed"; printf 'sha256-%s=\n' "$(printf 'e%.0s' {1..43})"; }
 
+  # Adding the APKs to the Nix store (tested in fetch_flat.bats).
+  # shellcheck disable=SC2329
+  lock_cache_apk() { printf '%s %s\n' "$1" "$2" >> "$BATS_TEST_TMPDIR/cached"; }
+
   # The backend binary check of cmd_lock (command -v finds functions).
   # shellcheck disable=SC2329
   gplaydl() { :; }
@@ -64,6 +68,12 @@ setup() {
   # the config's own sha256, lowercased
   [ "$(jq -r '.apps["com.example.url"].sha256' "$lock")" = "$(printf 'a%.0s' {1..64})" ]
   [ "$(jq -r '.apps["com.example.url"].url' "$lock")" = "https://example.org/app.apk" ]
+}
+
+@test "lock: every pinned URL APK is added to the store" {
+  run cmd_lock -c "$CONFIG"
+  grep -qx "com.example.gh $(printf 'b%.0s' {1..64})" "$BATS_TEST_TMPDIR/cached"
+  grep -qx "com.example.url $(printf 'a%.0s' {1..64})" "$BATS_TEST_TMPDIR/cached"
 }
 
 @test "lock: a failed lookup keeps the app's previous entry" {

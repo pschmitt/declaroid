@@ -13,8 +13,13 @@
       "store": "gplay",
       "versionCode": 85124331
     },
+    "org.example.file": {
+      "hash": "sha256-zs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs4=",
+      "path": "~/Downloads/file.apk",
+      "store": "local"
+    },
     "org.example.gh": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "abababababababababababababababababababababababababababababababab",
       "store": "github",
       "url": "https://example.org/a.apk"
     }

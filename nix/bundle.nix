@@ -1,5 +1,9 @@
 # Builds a directory of APKs from declaroid lock files (`declaroid lock`):
-# one fixed-output fetchurl per app, linked as <pkg>.apk; a Google Play app
+# one fixed-output fetchurl per app, linked as <pkg>.apk (`declaroid lock`
+# and `fetch` also add the same file to the store, so a URL that has changed
+# since is no problem once it is cached); an app from a local file (`store:
+# local` with a `path`) is a flat `requireFile` of that name, to be added by
+# `declaroid lock`/`fetch` on a machine that has the file; a Google Play app
 # is a recursive fixed-output path named <pkg>-<versionCode> that Nix cannot
 # fetch (Play needs a session, and anonymous downloads are throttled):
 # `requireFile` asks for it to be added to the store first, outside Nix, with
@@ -35,6 +39,36 @@ let
       lock.version or null == 1
     ) "${toString file}: unsupported declaroid lock version";
     lock.apps;
+  # requireFile marks its result unfree, which would make evaluating a
+  # bundle fail for everyone without allowUnfree; the license of the app is
+  # not what such a pinned path is about.
+  noLicense =
+    drv:
+    drv.overrideAttrs (old: {
+      meta = removeAttrs old.meta [ "license" ];
+    });
+  # The flat fixed-output path of an app from a local file: what
+  # `nix-store --add-fixed sha256 <file named <pkg>.apk>` makes, the same
+  # path a fetchurl of that name and hash has.
+  requireLocal =
+    pkg: app:
+    noLicense (requireFile {
+      name = "${pkg}.apk";
+      inherit (app) hash;
+      message = ''
+        The APK of ${pkg} is not in the Nix store. It is a local file
+        (${app.path or "see the app's path: in the declaroid config"}), pinned with the hash ${app.hash}.
+
+        Add it with
+
+          declaroid fetch <the lock file>
+
+        on a machine that has the file (or any binary cache that has it
+        provides it), or by hand: name the file ${pkg}.apk and run
+
+          nix-store --add-fixed sha256 ${pkg}.apk
+      '';
+    });
   # The recursive fixed-output path of a Play app. It has no builder: if it
   # is neither in the store nor substitutable, building fails with `message`.
   # Backend and architecture only matter for fetching it (declaroid reads
@@ -44,7 +78,7 @@ let
     let
       name = "${pkg}-${toString app.versionCode}";
     in
-    (requireFile {
+    noLicense (requireFile {
       inherit name;
       inherit (app) hash;
       hashMode = "recursive";
@@ -63,13 +97,7 @@ let
 
         The result must have the hash ${app.hash}.
       '';
-    }).overrideAttrs
-      (old: {
-        # requireFile marks its result unfree, which would make evaluating
-        # a bundle fail for everyone without allowUnfree; the app's own
-        # license is not what this path (a pinned file) is about.
-        meta = removeAttrs old.meta [ "license" ];
-      });
+    });
   # An app given as an APK is not also asked for from Play.
   apps = lib.filterAttrs (pkg: _: !(apks ? ${pkg})) (
     lib.foldl' (acc: file: acc // readLock file) { } (lib.filter (f: f != null) lockFiles)
@@ -77,28 +105,27 @@ let
   # The Play apps' paths by package id (the bundle's own dependencies; for
   # the flake check that they are where `declaroid fetch` puts them).
   playApps = lib.mapAttrs fetchGplay (lib.filterAttrs (_: app: (app.store or null) == "gplay") apps);
+  # Everything but Play apps, by file name: fetchurl or requireFile.
+  apkApps = lib.mapAttrs' (
+    pkg: app:
+    lib.nameValuePair "${pkg}.apk" (
+      if (app.store or null) == "local" then
+        requireLocal pkg app
+      else
+        fetchurl {
+          name = "${pkg}.apk";
+          inherit (app) url sha256;
+        }
+    )
+  ) (lib.filterAttrs (_: app: (app.store or null) != "gplay") apps);
 in
 (linkFarm name (
-  lib.mapAttrsToList
-    (name: path: {
-      inherit name path;
-    })
-    (
-      lib.mapAttrs' (
-        pkg: app:
-        if (app.store or null) == "gplay" then
-          lib.nameValuePair pkg playApps.${pkg}
-        else
-          lib.nameValuePair "${pkg}.apk" (fetchurl {
-            name = "${pkg}.apk";
-            inherit (app) url sha256;
-          })
-      ) apps
-      // lib.mapAttrs' (pkg: path: lib.nameValuePair "${pkg}.apk" path) apks
-    )
+  lib.mapAttrsToList (name: path: { inherit name path; }) (
+    playApps // apkApps // lib.mapAttrs' (pkg: path: lib.nameValuePair "${pkg}.apk" path) apks
+  )
 )).overrideAttrs
   (old: {
     passthru = (old.passthru or { }) // {
-      inherit playApps;
+      inherit playApps apkApps;
     };
   })

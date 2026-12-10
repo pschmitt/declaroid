@@ -25,17 +25,35 @@ write elsewhere):
   one made by gplay-cli also has `"backend": "gplay-cli"` (the file names,
   so the hash, differ between the backends; no field means gplaydl).
   It needs `gplaydl` (or `gplay-cli`) and `nix` on the PATH.
-- `local` apps are not locked: they already name a file.
+- `local`: a single APK file (`path`, `~` is expanded) is pinned by the SRI
+  hash of its content: `{"store": "local", "hash": "sha256-...", "path": "~/Downloads/app.apk"}`
+  (`path` as written in the config, so `fetch` can find the file again).
+  For an app that is only distributed as a manual download (APKMirror).
+  A glob or a directory of splits is not locked. If the file does not exist
+  on the machine running `lock`, the entry of the last lock is kept.
+
+Every APK `lock` pins (github, url, fdroid, izzyondroid, local) is also
+**added to the Nix store** as `<pkg>.apk`, exactly the path the bundle's
+`fetchurl` of that name and hash has (`nix-store --add-fixed sha256` of a
+file with that name). So the file is in the store from the day it was
+locked: a URL that serves another file later (a rolling `latest` release
+that CI re-uploads) does not break the bundle, and `fetch --push` can put it
+in a binary cache. Adding it is best effort for the URL stores (a warning);
+for `local` it is required.
 
 `if:` conditions are not evaluated, so one lock covers every device a
 config can match; apps with `state.installed: false` are left out. A
 lookup that fails keeps the app's previous entry and makes `lock` fail.
 Re-run `lock` to move to newer releases. A release asset that is replaced
 in place (a rolling `latest` or nightly tag) fails the Nix fetch with a
-hash mismatch until the next `lock`.
+hash mismatch if the locked file is in neither the store nor a binary cache
+(see above); re-run `lock` then.
 
 The flake's `lib.mkBundle` turns a lock file into one directory of APKs,
-`<pkg>.apk` each, every one a fixed-output `fetchurl`. A Google Play app is
+`<pkg>.apk` each, every one a fixed-output `fetchurl` (so a URL that still
+serves the locked file works without any cache), or, for an app from a
+`local` file, a flat `requireFile` named `<pkg>.apk` whose message says to
+run `declaroid fetch` (on a machine that has the file). A Google Play app is
 instead a directory `<pkg>/` of base and split APKs, and **Nix does not
 download it**: Google Play needs an account session and throttles anonymous
 ones, which cannot be given to a sandboxed build. It is a `requireFile`, the
@@ -56,23 +74,31 @@ unchanged.
 
 ### `fetch`
 
-`declaroid fetch [LOCKFILE...]` provides every Google Play app of the lock
-files (default: the lock file of the config `-c`/`$DECLAROID_CONFIG`, like
+`declaroid fetch [LOCKFILE...]` provides every app of the lock files
+(default: the lock file of the config `-c`/`$DECLAROID_CONFIG`, like
 `lock`; a meta config's devices each) in the store. For each one it
 computes the store path (`nix-store --print-fixed-path`), and
 
 1. skips it if the path is valid,
 2. else tries to substitute it from the configured binary caches
    (`nix-store --realise`),
-3. else downloads exactly that version code outside Nix with the backend and
-   architecture the lock entry names (`gplay-cli download PKG VERSIONCODE`,
-   or `gplaydl download PKG -a ARCH -v VERSIONCODE`), checks the NAR hash
-   against the lock and adds it with `nix-store --add-fixed --recursive sha256`.
+3. else gets it outside Nix, checks it against the lock and adds it with
+   `nix-store --add-fixed`:
+   - a **Google Play app**: downloads exactly that version code with the
+     backend and architecture the lock entry names (`gplay-cli download PKG
+     VERSIONCODE`, or `gplaydl download PKG -a ARCH -v VERSIONCODE`); NAR hash;
+   - an app with a **URL** (github, url, fdroid, izzyondroid): downloads the
+     URL. If it now serves another file, that is an error ("Upstream
+     changed; re-run `declaroid lock`");
+   - an app from a **local file**: copies the file at the entry's `path`, if
+     it is there and unchanged; otherwise it is an error that says the
+     file is missing (run `fetch` on a machine that has it, with `--push`).
 
-Progress is logged as `[i/N] <pkg>-<versionCode> (<pkg>)`; it exits non-zero
-and lists every app it could not provide. `--push` pushes what it added with
-`niks3 push --stdin` (a warning if `niks3` is not on the PATH); `-k` only
-reports what it would download. A download needs the account of
+Progress is logged as `[i/N] <name> (<pkg>)` (`<pkg>-<versionCode>` for Play,
+`<pkg>.apk` for the rest); it exits non-zero and lists every app it could
+not provide. `--push` pushes **every** path of the lock, the ones already
+there too, with `niks3 push --stdin` (a warning if `niks3` is not on the
+PATH); `-k` only reports what it would do. A download needs the account of
 [Stores](stores.md#backends-gplaydl-and-gplay-cli) for reliability, but works
 anonymously for the current version of an app too.
 

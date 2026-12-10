@@ -434,3 +434,26 @@ config doesn't pin one down; see `resolve_root_framework`), so pin
 condition needs to see. An unrecognized `type:` (a typo, `type: cofnig`)
 simply never matches -- `if:` blocks aren't schema-validated, the same
 leniency an unrecognized/mistyped getprop name already gets.
+
+## Apps for Nix bundles
+
+`declaroid lock` pins an app to a lock file next to the config (see
+[Nix bundles](nix-bundles.md)). Which app entries it can pin depends on the
+store: `gplay`, `github`, `url`, `fdroid` and `izzyondroid` always; `local`
+only with a `path` that is a single APK file, which is how an app that is
+only distributed as a manual download (APKMirror) goes into a bundle:
+
+```yaml
+- name: Hyperion Dock
+  pkg: projekt.hyperion.dock
+  store: local
+  path: ~/Downloads/hyperion-dock.apk   # one file; "~" is expanded by lock/fetch
+  sha256: 88fb0aee...11a5bcf3           # optional: lock fails if the file differs
+```
+
+`lock` records the file's hash and adds it to the Nix store; the bundle then
+has a `requireFile` for it, satisfied on any machine by `declaroid fetch`
+(from the store, a binary cache or `path` if the file is there). `apply`
+installs it from the bundle like every other app. (`apk` in the Home Manager
+module is for an APK that Nix builds or fetches itself; this is for a file
+that only exists on your machine.)

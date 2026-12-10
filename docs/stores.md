@@ -191,6 +191,16 @@ it requires `path` to resolve to exactly one file (a mismatch, or a
 multi-file match with `sha256` set, fails the app rather than guessing
 which file it was meant for).
 
+`declaroid lock` can pin a single local file (not a glob or a directory):
+the entry is `{"store": "local", "hash": "sha256-...", "path": "..."}`, the
+file is added to the Nix store as `<pkg>.apk`, and the bundle has a
+`requireFile` for it, so an app that is only distributed as a manual download
+(APKMirror) still goes through the bundle and a binary cache (see
+[Nix bundles](nix-bundles.md)). `declaroid fetch` adds it again from `path`
+on a machine that has the file. `sha256` in the config, if set, is checked
+when locking. Other stores' APKs (`github`, `url`, `fdroid`, `izzyondroid`)
+are added to the store as `<pkg>.apk` by `lock` as well.
+
 ## Caching
 
 Downloads for `gplay`, `github`, and `url` apps are cached under

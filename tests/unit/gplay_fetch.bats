@@ -66,8 +66,7 @@ setup() {
   LOCK="$BATS_TEST_TMPDIR/phone.lock.json"
   jq -n --arg hash "$HASH" '{version: 1, apps: {
     "com.example.play": {store: "gplay", versionCode: 85124331, arch: "arm64", hash: $hash},
-    "com.example.cli": {store: "gplay", versionCode: 7, arch: "arm64", hash: $hash, backend: "gplay-cli"},
-    "com.example.gh": {store: "github", url: "https://example.org/a.apk", sha256: "00"}}}' > "$LOCK"
+    "com.example.cli": {store: "gplay", versionCode: 7, arch: "arm64", hash: $hash, backend: "gplay-cli"}}}' > "$LOCK"
 }
 
 # shellcheck disable=SC2329 # used by the tests
@@ -112,7 +111,7 @@ not_called() { ! grep -q -- "$1" "$CALLS"; }
   grep -q "^gplay-cli download com.example.cli 7 -o .* --no-bundle$" "$CALLS"
   grep -q -- "--add-fixed --recursive sha256 .*/com.example.play-85124331$" "$CALLS"
   [[ "$output" == *"added /nix/store/fakehash-com.example.play-85124331"* ]]
-  [[ "$output" == *"2 Google Play app(s) in the Nix store"* ]]
+  [[ "$output" == *"2 app(s) in the Nix store"* ]]
   # the temporary download is gone
   [ -z "$(find "$CACHE_ROOT" -mindepth 1 -name 'fetch.*' 2>/dev/null)" ]
 }
@@ -129,9 +128,9 @@ not_called() { ! grep -q -- "$1" "$CALLS"; }
   FAKE_FAIL=1
   run cmd_fetch "$LOCK"
   [ "$status" -eq 1 ]
-  [[ "$output" == *"Could not provide 2 of 2 Google Play app(s)"* ]]
-  [[ "$output" == *"com.example.play 85124331"* ]]
-  [[ "$output" == *"com.example.cli 7"* ]]
+  [[ "$output" == *"Could not provide 2 of 2 app(s)"* ]]
+  [[ "$output" == *"com.example.play-85124331"* ]]
+  [[ "$output" == *"com.example.cli-7"* ]]
   [[ "$output" == *"older version code often fails"* ]]
 }
 

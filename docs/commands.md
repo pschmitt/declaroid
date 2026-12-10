@@ -15,8 +15,8 @@ $ declaroid COMMAND [OPTIONS]
 | `search QUERY` | Search Google Play and/or F-Droid; no device or config needed |
 | `add QUERY` | Search, then append the picked app to the config (fzf picker if more than one match) |
 | `download QUERY`, `dl` | Search, then download the picked app's APK(s) to `-o`/`--output` (default: `.`); no device or config needed |
-| `lock` | Pin the config's github/url/fdroid/izzyondroid apps to a URL and sha256, and gplay apps to a version code and NAR hash, in `CONFIG.lock.json` (see [Nix bundles](nix-bundles.md)); `-o FILE` writes elsewhere |
-| `fetch [LOCKFILE...]` | Put the Google Play apps of lock files (default: the config's lock file) into the Nix store for `lib.mkBundle`: substituted from a binary cache, else downloaded at exactly the locked version code outside Nix, hash-checked and added; exits non-zero listing what it could not provide (see [Nix bundles](nix-bundles.md#fetch)). `fetch` used to be an alias of `download`; that is now `download`/`dl` only |
+| `lock` | Pin the config's github/url/fdroid/izzyondroid apps to a URL and sha256, and gplay apps to a version code and NAR hash, and a single `local` APK file to its hash, in `CONFIG.lock.json`; every pinned APK is also added to the Nix store (see [Nix bundles](nix-bundles.md)); `-o FILE` writes elsewhere |
+| `fetch [LOCKFILE...]` | Put every app of lock files (default: the config's lock file) into the Nix store for `lib.mkBundle`: substituted from a binary cache, else got outside Nix (a Play app at exactly the locked version code, a URL, or the local file) and hash-checked, then added; exits non-zero listing what it could not provide (see [Nix bundles](nix-bundles.md#fetch)). `fetch` used to be an alias of `download`; that is now `download`/`dl` only |
 | `devices`, `list` | List connected adb devices (serial, model, codename, connection) |
 | `clear-cache [PKG...]` | Remove cached APK downloads, all of them or just the given package(s) |
 | `generate-config`, `dump` | Print a YAML config seeded from what's installed on a device |
@@ -45,7 +45,7 @@ $ declaroid COMMAND [OPTIONS]
 | `-l, --limit N` | search, add, download | Max results per store (default: 10) |
 | `--sort-by KEY` | diff, devices | Sort output case-insensitively. diff: `name` (default) or `pkg`. devices: `serial` (default), `model`, `codename`, or `connection` |
 | `--bulk, --all-devices, --all` | all | Target every matching device instead of erroring out on ambiguity |
-| `--push` | fetch | Push the paths `fetch` added to the binary cache with `niks3 push --stdin` (warns if `niks3` is not on the PATH) |
+| `--push` | fetch | Push every path of the lock to the binary cache with `niks3 push --stdin` (warns if `niks3` is not on the PATH) |
 | `-h, --help` | all | Show help |
 
 ## Generating a config from an existing device
