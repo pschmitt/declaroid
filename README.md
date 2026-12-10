@@ -94,3 +94,7 @@ declaroid apply                   # show the plan, confirm, install
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+The logo combines the [Nix snowflake](https://github.com/NixOS/nixos-artwork)
+(CC-BY 4.0) and the [Android robot](https://developer.android.com/distribute/marketing-tools/brand-guidelines)
+(Google, CC-BY 3.0).
