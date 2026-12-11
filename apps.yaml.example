@@ -53,7 +53,7 @@ store: gplay
 
 # Optional, default false (apply only). Same as always passing
 # -g/--grant-permissions: grants every runtime permission at install time
-# instead of prompting later. No effect on store: fdroid/izzyondroid apps.
+# instead of prompting later. No effect on F-Droid-format (fdroid/izzyondroid/fdroid_repo) apps.
 # grant_permissions: true
 
 apps:
@@ -66,6 +66,15 @@ apps:
   - name: Aurora Store
     pkg: com.aurora.store
     store: fdroid
+
+  # An app from another F-Droid-format repo: FUTO's. The fingerprint (the
+  # SHA-256 of the repo's signing certificate) is checked against the index.
+  - name: FUTO Keyboard
+    pkg: org.futo.inputmethod.latin
+    store: fdroid
+    fdroid_repo:
+      url: https://app.futo.org/fdroid/repo
+      fingerprint: 39D47869D29CBFCE4691D9F7E6946A7B6D7E6FF4883497E6E675744ECDFA6D6D
 
   - name: Findroid Plus
     pkg: dev.pschmitt.findroidplus

@@ -1,0 +1,7 @@
+apps:
+  - {name: Main, pkg: a.main, store: fdroid}
+  - {name: Main2, pkg: a.main2, store: fdroid}
+  - {name: Futo, pkg: a.futo, store: fdroid, fdroid_repo: {url: "https://example.org/repo", fingerprint: "AB:CD"}}
+  - {name: Futo2, pkg: a.futo2, store: fdroid, fdroid_repo: {url: "https://example.org/repo", fingerprint: "AB:CD"}}
+  - {name: Izzy, pkg: a.izzy, store: izzyondroid}
+  - {name: Play, pkg: a.play}

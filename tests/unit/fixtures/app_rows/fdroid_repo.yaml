@@ -1,0 +1,17 @@
+store: fdroid
+
+apps:
+  - name: Map
+    pkg: com.example.map
+    fdroid_repo:
+      url: https://example.org/repo
+      fingerprint: "AB:CD"
+  - name: String
+    pkg: com.example.str
+    fdroid_repo: https://example.net/repo
+  - name: No url
+    pkg: com.example.nourl
+    fdroid_repo:
+      fingerprint: AB
+  - name: Main
+    pkg: com.example.main

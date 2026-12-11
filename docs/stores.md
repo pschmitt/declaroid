@@ -97,6 +97,43 @@ once per `apply` invocation if any configured app uses this store.
 fdroidcl manages its own APK cache; declaroid doesn't wrap it in its own
 cache directory.
 
+### `fdroid` with `fdroid_repo`: any other F-Droid-format repo
+
+An app with `store: fdroid` and a `fdroid_repo` comes from that repo instead
+of F-Droid's own, e.g. FUTO Keyboard from FUTO's repo:
+
+```yaml
+- name: FUTO Keyboard
+  pkg: org.futo.inputmethod.latin
+  store: fdroid
+  fdroid_repo:
+    url: https://app.futo.org/fdroid/repo
+    fingerprint: 39D47869D29CBFCE4691D9F7E6946A7B6D7E6FF4883497E6E675744ECDFA6D6D
+```
+
+`url` is required. `fingerprint` is the SHA-256 of the repo's signing
+certificate (as the repo publishes it, with or without colons, any case);
+it is optional but recommended. A plain URL string (`fdroid_repo:
+https://...`) works too. Share one repo between apps with a YAML anchor.
+
+fdroidcl does not check the signature of an index, so with a fingerprint
+declaroid does it: after every index fetch (and when a repo is first set up)
+it checks the signer's certificate fingerprint, the signature of the
+`index-v1.jar`, and the signed digest of `index-v1.json`; an index that
+fails is deleted and the app fails. Without a fingerprint the index is
+trusted as served over HTTPS (fdroidcl still checks each APK against the
+index's SHA-256). This needs `openssl` and `unzip` (in the Nix package).
+`fdroid_repo` has no effect on other stores.
+
+Every repo gets its own isolated fdroidcl config under
+`${XDG_CACHE_HOME:-$HOME/.cache}/declaroid/fdroidcl-<host>-<hash of the URL>/`,
+for the reasons given next, so repos never mix with each other or with your
+real fdroidcl config. `apply`, `download`, `diff`, `lock` and `fetch` and Nix
+bundles work as for any fdroid app; `lock` pins the repo's URL plus the
+APK's file name and the sha256, like for fdroid apps. To find or add apps
+from such a repo use `declaroid search|add|download --fdroid-repo URL
+[--fdroid-fingerprint SHA256]` (`add` writes the `fdroid_repo` entry).
+
 ### `izzyondroid`
 
 [IzzyOnDroid](https://apt.izzysoft.de/fdroid/) is a separate F-Droid-format
@@ -118,6 +155,9 @@ removed from it). That isolation is also what makes `search`/`add
 --store izzyondroid` correctly scoped to just IzzyOnDroid results with no
 extra filtering -- there's nothing else registered in that config to mix
 in. Your real `~/.config/fdroidcl` is never touched by this.
+
+`izzyondroid` is the built-in instance of the `fdroid_repo` mechanism above
+(its index is pinned to IzzyOnDroid's signing fingerprint).
 
 ### `github`
 

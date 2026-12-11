@@ -268,3 +268,58 @@ setup() {
   [ "$(jq -r '.apps["com.example.play"].hash' "$lock")" != "$old" ]
   [ -f "$CACHE_ROOT/com.example.play/.lock-hash-gplay-cli-85022643-arm64" ]
 }
+
+@test "lock: a fdroid app of a third-party repo is pinned to that repo's URL" {
+  # shellcheck disable=SC2329
+  fdroid_refresh_index() { :; }
+  # shellcheck disable=SC2329
+  fetch_fdroid_apk() {
+    printf 'fetch %s %s %s\n' "$1" "$2" "$3" >> "$BATS_TEST_TMPDIR/refreshed"
+    printf 'keyboard' > "$BATS_TEST_TMPDIR/keyboard-1.apk"
+    printf '%s\n' "$BATS_TEST_TMPDIR/keyboard-1.apk"
+  }
+  cat > "$CONFIG" << 'EOF'
+apps:
+  - name: Keyboard
+    pkg: org.example.kb
+    store: fdroid
+    fdroid_repo:
+      url: https://example.org/fdroid/repo/
+      fingerprint: "AB:CD:EF"
+EOF
+  run cmd_lock -c "$CONFIG"
+  # not a SHA-256
+  [ "$status" -eq 1 ]
+
+  sed -i "s/AB:CD:EF/$(printf 'ab%.0s' {1..32})/" "$CONFIG"
+  run cmd_lock -c "$CONFIG"
+  [ "$status" -eq 0 ]
+  lock="$BATS_TEST_TMPDIR/devices/phone.lock.json"
+  [ "$(jq -r '.apps["org.example.kb"].store' "$lock")" = fdroid ]
+  [ "$(jq -r '.apps["org.example.kb"].url' "$lock")" = https://example.org/fdroid/repo/keyboard-1.apk ]
+  [ "$(jq -r '.apps["org.example.kb"].sha256' "$lock")" = "$(printf keyboard | sha256sum | cut -d' ' -f1)" ]
+  grep -qx "fetch org.example.kb https://example.org/fdroid/repo $(printf 'ab%.0s' {1..32})" "$BATS_TEST_TMPDIR/refreshed"
+}
+
+@test "lock: izzyondroid and plain fdroid keep their repos" {
+  # shellcheck disable=SC2329
+  fdroid_refresh_index() { :; }
+  # shellcheck disable=SC2329
+  fetch_fdroid_apk() {
+    printf 'fetch %s [%s]\n' "$1" "$2" >> "$BATS_TEST_TMPDIR/refreshed"
+    printf 'x' > "$BATS_TEST_TMPDIR/$1.apk"
+    printf '%s\n' "$BATS_TEST_TMPDIR/$1.apk"
+  }
+  cat > "$CONFIG" << 'EOF'
+apps:
+  - {name: Izzy, pkg: a.izzy, store: izzyondroid}
+  - {name: Main, pkg: a.main, store: fdroid}
+EOF
+  run cmd_lock -c "$CONFIG"
+  [ "$status" -eq 0 ]
+  lock="$BATS_TEST_TMPDIR/devices/phone.lock.json"
+  [ "$(jq -r '.apps["a.izzy"].url' "$lock")" = https://apt.izzysoft.de/fdroid/repo/a.izzy.apk ]
+  [ "$(jq -r '.apps["a.izzy"].store' "$lock")" = izzyondroid ]
+  [ "$(jq -r '.apps["a.main"].url' "$lock")" = https://f-droid.org/repo/a.main.apk ]
+  grep -qx 'fetch a.main \[\]' "$BATS_TEST_TMPDIR/refreshed"
+}

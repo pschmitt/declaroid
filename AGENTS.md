@@ -187,8 +187,8 @@ install, quick start and the docs table; details go to `docs/`.
   in right next to the existing `user_args` array at each of those three
   call sites -- `install_local` needs no separate handling, it already
   routes through `install_apk_files`. `fdroidcl install --help` (checked
-  directly) has no `-g`-equivalent flag at all, so `install_fdroid`/
-  `install_izzyondroid` are untouched -- documented as a real, permanent
+  directly) has no `-g`-equivalent flag at all, so `install_fdroid`
+  is untouched -- documented as a real, permanent
   no-op for `store: fdroid`/`izzyondroid`, not an oversight.
 - `profile: all` (or a specific id) in the config takes priority over the
   auto-detected current profile (see `effective_target_user`) -- but the
@@ -329,8 +329,20 @@ install, quick start and the docs table; details go to `docs/`.
   variable: `VAR="$val" yq '...env(VAR)...'` (a command-prefix assignment)
   scopes it to just that one invocation. Variable names are prefixed
   `DECLAROID_` to avoid colliding with an unrelated already-set env var.
-- **`store: izzyondroid` runs every fdroidcl call through an isolated
-  XDG_CONFIG_HOME/XDG_CACHE_HOME, never the user's real fdroidcl config.**
+- **Every F-Droid-format repo other than F-Droid's own (`store: izzyondroid`,
+  `store: fdroid` + `fdroid_repo:`) runs its fdroidcl calls through its own
+  isolated XDG_CONFIG_HOME/XDG_CACHE_HOME, never the user's real fdroidcl
+  config.** `izzyondroid` is just the built-in instance (fixed URL and
+  fingerprint, config dir `fdroidcl-izzyondroid`); the generic path is
+  `fdroid_resolve_repo` (sets `FDROID_REPO_URL`/`FDROID_REPO_FPR` from an
+  app's `store` + `CURRENT_FDROID_REPO`/`CURRENT_FDROID_FPR`),
+  `fdroidcl_repo URL ...`, `ensure_fdroid_repo`, `fdroid_refresh_index`,
+  `fetch_fdroid_apk PKG [URL FPR]`. fdroidcl itself verifies no index
+  signature, so `fdroid_repo_verify` does (cert fingerprint, signature, signed
+  digests; needs openssl+unzip) after every index fetch and deletes a jar
+  that fails. Never `repo add` into the real config, and keep what
+  `ensure_fdroid_repo` runs on stderr (callers capture stdout). The rest of
+  this bullet is the history of why, written for izzyondroid.
   fdroidcl merges every *enabled* repo in whichever config it's pointed at
   into one combined index -- there's no per-repo scoping in `search`/
   `show`/`install` at all -- and `fdroidcl repo add` isn't idempotent (it
@@ -344,7 +356,7 @@ install, quick start and the docs table; details go to `docs/`.
   (1) overriding bare `$HOME` alone does **not** redirect fdroidcl -- it
   reads `XDG_CONFIG_HOME`/`XDG_CACHE_HOME` directly, and those were already
   set in the environment, taking priority; both must be overridden
-  together, which is what `izzyondroid_fdroidcl()` does. (2) The isolated
+  together, which is what `fdroidcl_repo()` does. (2) The isolated
   config also has F-Droid's own default repos (`f-droid`, `f-droid-archive`)
   removed from it on first setup, leaving *only* IzzyOnDroid registered --
   this is what makes `search --store izzyondroid` naturally scoped to just

@@ -28,16 +28,6 @@ ROW_SEP=$'\x1f'
 # loaded, or when a config has no `profiles:` section at all.
 declare -A PROFILE_ALIASES=()
 
-# Set by cmd_apply the first time it refreshes each repo index, so a
-# meta-config's `configs:` fan-out (run_meta_config calling cmd_apply once
-# per leaf config, in-process, not a fresh declaroid invocation per leaf --
-# see run_meta_config) refreshes each index at most once per declaroid
-# run instead of once per leaf. Every leaf still resolves its own
-# device/apps/root/etc independently; only this network round-trip is
-# deduplicated across them.
-FDROID_INDEX_UPDATED=""
-IZZYONDROID_INDEX_UPDATED=""
-
 # Every resolve_config-produced temp file (across the whole process, not
 # just the current cmd_apply/cmd_uninstall/cmd_diff/cmd_modules call) that
 # still needs to be rm -f'd at exit -- see register_resolved_config_cleanup.
@@ -232,7 +222,7 @@ ${C_BOLD}Options:${C_RESET}
                           (apply only) Pass -g to adb install/install-multiple, granting
                           every runtime permission at install time instead of prompting
                           later (gplay/github/url/local only -- fdroidcl's own install has
-                          no equivalent, so this is a no-op for fdroid/izzyondroid)
+                          no equivalent, so this is a no-op for every F-Droid-format store)
       ${C_YELLOW}--reboot${C_RESET}            (apply only) Reboot the target device(s) at the end if any
                           module(s) were installed (no-op otherwise)
   ${C_YELLOW}-y, --yes, --noconfirm, --no-confirm${C_RESET}
@@ -255,6 +245,11 @@ ${C_BOLD}Options:${C_RESET}
       ${C_YELLOW}--store gplay|fdroid|izzyondroid|any${C_RESET}
                           (search, add, download) Which store(s) to search (default: any;
                           izzyondroid is opt-in, not part of "any")
+      ${C_YELLOW}--fdroid-repo URL${C_RESET}   (search, add, download) Search another F-Droid-format repo
+                          (implies --store fdroid; \`add\` writes it as the app's fdroid_repo)
+      ${C_YELLOW}--fdroid-fingerprint SHA256${C_RESET}
+                          (search, add, download) Signing certificate fingerprint to pin
+                          the --fdroid-repo index to
   ${C_YELLOW}-l, --limit N${C_RESET}          (search, add, download) Max results per store (default: 10)
       ${C_YELLOW}--sort-by KEY${C_RESET}       (diff, devices) Sort output, case-insensitively.
                           diff: name (default) or pkg. devices: serial
@@ -370,7 +365,7 @@ ${C_BOLD}Config schema:${C_RESET}
   grant_permissions: true|false               # optional, default false (apply only); equivalent
                                                # to always passing -g/--grant-permissions. The
                                                # CLI flag and this OR together. No effect on
-                                               # store: fdroid/izzyondroid apps (see -g above).
+                                               # F-Droid-format apps (see -g above).
   obtainium_auto_track: true|false            # optional, default false (apply only); auto-adds
                                                # every apps: entry with store: github to
                                                # Obtainium's tracked repos (see obtainium: below),
@@ -414,6 +409,11 @@ ${C_BOLD}Config schema:${C_RESET}
       pkg: <package id>
       store: gplay|fdroid|izzyondroid|github|local|url  # optional, overrides the top-level default
       repo: <owner>/<repo>          # required when store is github
+      fdroid_repo:                  # optional (store: fdroid only); another F-Droid-format
+        url: <http(s) URL>          # repo instead of F-Droid's own, e.g.
+        fingerprint: <sha256>       # https://app.futo.org/fdroid/repo. The index is checked
+                                     # against the signing certificate fingerprint when
+                                     # given (recommended). A plain URL string works too.
       asset: <regex>                # (github only) selects the release asset;
                                      # default: '\\.apk\$'. Must match exactly one
                                      # asset -- narrow it for multi-arch/multi-flavor
@@ -515,11 +515,16 @@ izzyondroid is mechanically identical to fdroid (both go through fdroidcl),
 but through an isolated, IzzyOnDroid-only fdroidcl config under
 ${CACHE_ROOT}/fdroidcl-izzyondroid/ -- not your regular fdroidcl config --
 so it never leaks IzzyOnDroid results into a plain \`store: fdroid\` and
-vice versa. Set up once automatically on first use.
+vice versa. Set up once automatically on first use. It is the built-in
+instance of the general mechanism: an app with \`store: fdroid\` and a
+\`fdroid_repo:\` (url, optional fingerprint) comes from that F-Droid-format
+repo, through its own isolated config under ${CACHE_ROOT}/fdroidcl-<host>-<hash>/.
+With a fingerprint, declaroid verifies the index signature (fdroidcl does
+not) and refuses an index signed by anyone else.
 
 APKs downloaded from gplay/github/url are cached under ${CACHE_ROOT}/<package-id>/
-so repeated installs don't re-download (see --force-download). fdroid and
-izzyondroid apps are cached by fdroidcl itself; local apps aren't cached
+so repeated installs don't re-download (see --force-download). fdroid,
+izzyondroid and fdroid_repo apps are cached by fdroidcl itself; local apps aren't cached
 (nothing to cache). Module zips (source: github/url) are cached the same
 way, under ${CACHE_ROOT}/modules/<module-id>/.
 
@@ -577,6 +582,17 @@ config_stores() {
 
   # shellcheck disable=SC2016
   yq -r '(.store // "gplay") as $d | [.apps[] | (.store // $d)] | unique | .[]' "$config"
+}
+
+# The F-Droid-format repos the config's apps come from, one unique row per
+# repo: store, fdroid_repo url, fdroid_repo fingerprint ($ROW_SEP-joined; the
+# last two are empty for the main F-Droid repo and for izzyondroid). Feed a
+# row to fdroid_resolve_repo.
+config_fdroid_repos() {
+  local config="$1"
+
+  # shellcheck disable=SC2016
+  yq -r '(.store // "gplay") as $d | [.apps[] | select((.store // $d) == "fdroid" or (.store // $d) == "izzyondroid") | [(.store // $d), ((.fdroid_repo | select(tag == "!!str")) // (.fdroid_repo | select(tag == "!!map") | (.url // "!invalid")) // ""), ((.fdroid_repo | select(tag == "!!map") | .fingerprint) // "")] | join("'"$ROW_SEP"'")] | unique | .[]' "$config"
 }
 
 list_device_lines() {
@@ -1668,38 +1684,119 @@ install_gplay() {
 # -user flag though (defaulting to the current user itself if omitted), so
 # profile targeting still works. It has no -g/grant-permissions equivalent
 # at all (checked `fdroidcl install --help`) -- grant_permissions:/-g is a
-# no-op for store: fdroid/izzyondroid, documented as a known limitation
-# rather than silently ignored.
+# no-op for every F-Droid-format store (fdroid, izzyondroid, a third-party
+# fdroid_repo), documented as a known limitation rather than silently
+# ignored.
 install_fdroid() {
-  local -a user_args=()
+  fdroid_resolve_repo "$CURRENT_STORE" "$CURRENT_FDROID_REPO" "$CURRENT_FDROID_FPR" || return 1
+
+  local -a user_args=() fdroidcl_cmd=(fdroidcl)
   local user_val
   user_val="$(effective_target_user)"
   [[ -n "$user_val" ]] && user_args=(-user "$user_val")
-  ANDROID_SERIAL="$DEVICE_SERIAL" fdroidcl install "${user_args[@]}" "$CURRENT_PKG"
+
+  if [[ -n "$FDROID_REPO_URL" ]]
+  then
+    ensure_fdroid_repo "$FDROID_REPO_URL" "$FDROID_REPO_FPR" || return 1
+    fdroidcl_cmd=(fdroidcl_repo "$FDROID_REPO_URL")
+  fi
+  ANDROID_SERIAL="$DEVICE_SERIAL" "${fdroidcl_cmd[@]}" install "${user_args[@]}" "$CURRENT_PKG"
 }
 
+FDROID_MAIN_REPO_URL='https://f-droid.org/repo'
 IZZYONDROID_REPO_URL='https://apt.izzysoft.de/fdroid/repo'
-IZZYONDROID_XDG_CONFIG_HOME="$CACHE_ROOT/fdroidcl-izzyondroid/config"
-IZZYONDROID_XDG_CACHE_HOME="$CACHE_ROOT/fdroidcl-izzyondroid/cache"
+# SHA-256 of IzzyOnDroid's index signing certificate.
+IZZYONDROID_REPO_FPR='3bf0d6abfeae2f401707b6d966be743bf0eee49c2561b9ba39073711f628937a'
+
+# Set by fdroid_resolve_repo: the F-Droid-format repo of the app being
+# processed (empty URL: the main F-Droid repo through the user's own
+# fdroidcl config) and the signing certificate fingerprint to pin (may be
+# empty).
+FDROID_REPO_URL=""
+FDROID_REPO_FPR=""
+# Repos whose index was refreshed in this process, by URL ("main" for F-Droid).
+declare -gA FDROID_INDEX_REFRESHED=()
+# Repos whose index jar was verified in this process, by URL.
+declare -gA FDROID_INDEX_VERIFIED=()
+
+# Lowercase hex without separators, so "AB:CD" and "abcd" compare equal.
+fdroid_normalize_fpr() {
+  local fpr="${1,,}"
+  printf '%s\n' "${fpr//[: $'\t']/}"
+}
+
+# Which F-Droid-format repo an app comes from: store izzyondroid is the
+# built-in IzzyOnDroid instance; store fdroid is the main repo unless the
+# app has a fdroid_repo. Sets FDROID_REPO_URL/FDROID_REPO_FPR (see above).
+# Returns 1 for a repo that is not usable: no http(s) URL or a fingerprint
+# that is not a SHA-256.
+fdroid_resolve_repo() {
+  local store="$1" url="${2%/}" fpr="${3:-}"
+  FDROID_REPO_URL=""
+  FDROID_REPO_FPR=""
+
+  if [[ "$store" == izzyondroid ]]
+  then
+    url="$IZZYONDROID_REPO_URL"
+    fpr="$IZZYONDROID_REPO_FPR"
+  fi
+  [[ -n "$url" ]] || return 0
+
+  if [[ ! "$url" =~ ^https?://[^[:space:]]+$ ]]
+  then
+    log_error "${CURRENT_PKG:-fdroid_repo}: fdroid_repo needs an http(s) 'url', got '$url'"
+    return 1
+  fi
+
+  fpr="$(fdroid_normalize_fpr "$fpr")"
+  [[ -n "$fpr" || "$url" != "$IZZYONDROID_REPO_URL" ]] || fpr="$IZZYONDROID_REPO_FPR"
+  if [[ -n "$fpr" && ! "$fpr" =~ ^[0-9a-f]{64}$ ]]
+  then
+    log_error "${CURRENT_PKG:-fdroid_repo}: the fingerprint of $url is not a SHA-256 (64 hex digits)"
+    return 1
+  fi
+
+  FDROID_REPO_URL="$url"
+  FDROID_REPO_FPR="$fpr"
+}
+
+# The name of a repo in its own isolated fdroidcl config, and the name of
+# that config's directory: IzzyOnDroid keeps the name it always had, any
+# other repo is keyed by host and a hash of its URL.
+fdroid_repo_slug() {
+  local url="${1%/}" host
+  if [[ "$url" == "$IZZYONDROID_REPO_URL" ]]
+  then
+    printf 'izzyondroid\n'
+    return 0
+  fi
+  host="${url#*://}"
+  host="${host%%/*}"
+  printf '%s-%s\n' "${host//[^A-Za-z0-9.-]/_}" "$(printf '%s' "$url" | sha256sum | cut -c1-8)"
+}
+
+fdroid_repo_dir() {
+  printf '%s/fdroidcl-%s\n' "$CACHE_ROOT" "$(fdroid_repo_slug "$1")"
+}
 
 # fdroidcl merges every *enabled* repo in its config into one combined
 # index -- there's no per-repo scoping in `search`/`show`/`install` at all
 # (checked: no --repo flag anywhere), and `fdroidcl repo add` isn't
 # idempotent, it permanently mutates whichever config it targets. Doing
-# that against the user's real ~/.config/fdroidcl would leak IzzyOnDroid
-# into every future *plain* `store: fdroid` search/install too -- not a
+# that against the user's real ~/.config/fdroidcl would leak a third-party
+# repo into every future *plain* `store: fdroid` search/install too -- not a
 # hypothetical, this actually happened once during testing here and had to
-# be undone by hand. Instead, all IzzyOnDroid-related fdroidcl calls run
-# through this wrapper, which points XDG_CONFIG_HOME/XDG_CACHE_HOME at a
-# declaroid-managed directory (fdroidcl reads those directly, confirmed by
-# testing: overriding bare $HOME alone does *not* redirect it, since
-# XDG_CONFIG_HOME/XDG_CACHE_HOME were already set in the environment and
-# take priority) containing *only* the IzzyOnDroid repo. That isolation is
-# a second win beyond just not polluting the real config: with nothing
-# else enabled in it, search/show/install against this wrapper are
-# naturally scoped to just IzzyOnDroid for free, no per-result `fdroidcl
-# show` filtering needed to tell IzzyOnDroid matches apart from
-# everyone else's.
+# be undone by hand. Instead, every fdroidcl call for a repo other than the
+# main F-Droid one runs through this wrapper, which points
+# XDG_CONFIG_HOME/XDG_CACHE_HOME at a declaroid-managed directory per repo
+# URL (fdroidcl reads those directly, confirmed by testing: overriding bare
+# $HOME alone does *not* redirect it, since XDG_CONFIG_HOME/XDG_CACHE_HOME
+# were already set in the environment and take priority) containing *only*
+# that repo. That isolation is a second win beyond just not polluting the
+# real config: with nothing else enabled in it, search/show/install against
+# this wrapper are naturally scoped to just that repo for free, no
+# per-result `fdroidcl show` filtering needed to tell its matches apart
+# from everyone else's.
 #
 # `fdroidcl setup` looks related to repo management at a glance ("mass
 # installs ... excellent for backups") but is a different feature entirely
@@ -1707,46 +1804,183 @@ IZZYONDROID_XDG_CACHE_HOME="$CACHE_ROOT/fdroidcl-izzyondroid/cache"
 # answer to what declaroid already does), and its `setup add-repo` only
 # *references* an already-registered repo by name, it doesn't add a new
 # repo URL. There's no shortcut around `fdroidcl repo add` for this.
-izzyondroid_fdroidcl() {
-  XDG_CONFIG_HOME="$IZZYONDROID_XDG_CONFIG_HOME" XDG_CACHE_HOME="$IZZYONDROID_XDG_CACHE_HOME" fdroidcl "$@"
+fdroidcl_repo() {
+  local url="$1" dir
+  shift
+  dir="$(fdroid_repo_dir "$url")"
+  XDG_CONFIG_HOME="$dir/config" XDG_CACHE_HOME="$dir/cache" fdroidcl "$@"
 }
 
-ensure_izzyondroid_repo() {
-  mkdir -p "$IZZYONDROID_XDG_CONFIG_HOME" "$IZZYONDROID_XDG_CACHE_HOME"
+# Checks that an index jar (an F-Droid repo's index-v1.jar) is signed by the
+# certificate with the SHA-256 fingerprint $2: the fingerprint of the
+# signer's certificate, the signature of the .SF file, the .SF's digest of
+# the manifest and the manifest's digest of index-v1.json. fdroidcl checks
+# none of this itself (it reads whatever index the URL serves), so without
+# it a pinned fingerprint would not pin anything.
+verify_fdroid_index_jar() {
+  local jar="$1" want dir rc=0
+  want="$(fdroid_normalize_fpr "$2")"
+  dir="$(mktemp -d)" || return 1
+  verify_fdroid_index_jar_in "$jar" "$want" "$dir" || rc=$?
+  rm -rf "$dir"
+  return $rc
+}
 
-  if ! izzyondroid_fdroidcl repo 2>/dev/null | grep -qx 'Name: izzyondroid'
+verify_fdroid_index_jar_in() {
+  local jar="$1" want="$2" dir="$3"
+
+  if ! unzip -q -o "$jar" -d "$dir" 2>/dev/null
   then
-    log_step "Setting up an isolated fdroidcl config for IzzyOnDroid"
+    log_error "Cannot read the index jar $jar"
+    return 1
+  fi
+
+  local -a sigs
+  mapfile -t sigs < <(find "$dir/META-INF" -maxdepth 1 \( -iname '*.RSA' -o -iname '*.DSA' -o -iname '*.EC' \) | sort)
+  local sig="${sigs[0]:-}" sf="" manifest="$dir/META-INF/MANIFEST.MF"
+  if [[ -n "$sig" ]]
+  then
+    for sf in "${sig%.*}.SF" "${sig%.*}.sf"
+    do
+      [[ -f "$sf" ]] && break
+      sf=""
+    done
+  fi
+  if [[ -z "$sig" || -z "$sf" || ! -f "$manifest" || ! -f "$dir/index-v1.json" ]]
+  then
+    log_error "The index of $jar is not a signed F-Droid index"
+    return 1
+  fi
+
+  local got
+  got="$(openssl pkcs7 -inform DER -in "$sig" -print_certs 2>/dev/null | openssl x509 -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)" || got=""
+  if [[ "$got" != "$want" ]]
+  then
+    log_error "The index is signed by the certificate $got, not by the pinned $want"
+    return 1
+  fi
+
+  if ! openssl smime -verify -binary -inform DER -in "$sig" -content "$sf" -noverify -out /dev/null 2>/dev/null
+  then
+    log_error "The signature of the index is invalid"
+    return 1
+  fi
+
+  local algo digest expected
+  for algo in sha256 sha1
+  do
+    # SHA-256-Digest-Manifest / SHA1-Digest-Manifest
+    digest="${algo/sha256/SHA-256}"
+    digest="${digest/sha1/SHA1}"
+    expected="$(sed -n "s/^${digest}-Digest-Manifest: *//p" "$sf" | tr -d '\r' | head -n 1)"
+    [[ -n "$expected" ]] || continue
+    if [[ "$(openssl dgst "-$algo" -binary "$manifest" | base64 | tr -d '\n')" != "$expected" ]]
+    then
+      log_error "The signed digest of the index manifest does not match"
+      return 1
+    fi
+    expected="$(tr -d '\r' < "$manifest" | awk -v want="${digest}-Digest" '
+      /^Name: / { in_index = ($0 == "Name: index-v1.json"); next }
+      in_index && index($0, want ": ") == 1 { print substr($0, length(want) + 3); exit }')"
+    [[ -n "$expected" ]] || continue
+    if [[ "$(openssl dgst "-$algo" -binary "$dir/index-v1.json" | base64 | tr -d '\n')" != "$expected" ]]
+    then
+      log_error "The index (index-v1.json) does not match its signed digest"
+      return 1
+    fi
+    return 0
+  done
+
+  log_error "The index of $jar has no digest declaroid can verify (SHA-256 or SHA-1)"
+  return 1
+}
+
+# Verifies the index jar fdroidcl has in the isolated config of the repo
+# $1 against its pinned fingerprint $2 (nothing to do without one). A jar
+# that fails is deleted, so no later run uses it.
+fdroid_repo_verify() {
+  local url="$1" fpr="$2"
+  [[ -n "$fpr" ]] || return 0
+  [[ -z "${FDROID_INDEX_VERIFIED[$url]:-}" ]] || return 0
+
+  local dir slug jar
+  dir="$(fdroid_repo_dir "$url")"
+  slug="$(fdroid_repo_slug "$url")"
+  jar="$dir/config/fdroidcl/$slug.jar"
+  if [[ ! -f "$jar" ]]
+  then
+    log_error "No index of $url to verify (expected $jar)"
+    return 1
+  fi
+
+  if ! verify_fdroid_index_jar "$jar" "$fpr"
+  then
+    log_error "Refusing the index of $url: it is not signed by the pinned fingerprint"
+    rm -f "$jar" "$jar-etag" "$dir/cache/fdroidcl/cache-gob"
+    return 1
+  fi
+  FDROID_INDEX_VERIFIED[$url]=1
+}
+
+# Registers the repo $1 (pinned to the fingerprint $2, may be empty) in its
+# own isolated fdroidcl config on first use, fetches its index once, and
+# checks the index signature against the fingerprint. Everything fdroidcl
+# prints goes to stderr: callers capture stdout.
+ensure_fdroid_repo() {
+  local url="$1" fpr="$2" slug dir
+  slug="$(fdroid_repo_slug "$url")"
+  dir="$(fdroid_repo_dir "$url")"
+  mkdir -p "$dir/config" "$dir/cache"
+
+  if ! fdroidcl_repo "$url" repo 2>/dev/null | grep -qxF "Name: $slug"
+  then
+    log_step "Setting up an isolated fdroidcl config for $url"
     # A fresh config comes with f-droid/f-droid-archive pre-enabled by
     # default -- remove them so this isolated instance only ever knows
-    # about IzzyOnDroid (true single-repo scoping, not merely "enabled
+    # about its own repo (true single-repo scoping, not merely "enabled
     # alongside the others").
-    izzyondroid_fdroidcl repo remove f-droid >/dev/null 2>&1 || true
-    izzyondroid_fdroidcl repo remove f-droid-archive >/dev/null 2>&1 || true
-    izzyondroid_fdroidcl repo add izzyondroid "$IZZYONDROID_REPO_URL"
+    fdroidcl_repo "$url" repo remove f-droid >/dev/null 2>&1 || true
+    fdroidcl_repo "$url" repo remove f-droid-archive >/dev/null 2>&1 || true
+    fdroidcl_repo "$url" repo add "$slug" "$url" >&2 || return 1
     # A freshly-added repo has no cached index at all -- fetch it once,
     # right away, so the very first search/install right after registering
     # doesn't come up empty.
-    log_step "Fetching the IzzyOnDroid index (first time only)"
-    izzyondroid_fdroidcl update
   fi
+
+  # No index yet: a first setup, or one deleted because it failed its check.
+  if [[ ! -f "$dir/config/fdroidcl/$slug.jar" ]]
+  then
+    log_step "Fetching the index of $url"
+    fdroidcl_repo "$url" update >&2 || return 1
+    unset 'FDROID_INDEX_VERIFIED[$url]'
+  fi
+
+  fdroid_repo_verify "$url" "$fpr"
 }
 
-# Mechanically like install_fdroid, but through the isolated wrapper --
-# ANDROID_SERIAL/-user targeting work exactly the same way, just with
-# XDG_CONFIG_HOME/XDG_CACHE_HOME also redirected.
-install_izzyondroid() {
-  ensure_izzyondroid_repo
+# Refreshes the index of the repo FDROID_REPO_URL/FDROID_REPO_FPR (see
+# fdroid_resolve_repo), once per process; verifies it when pinned.
+fdroid_refresh_index() {
+  local key="${FDROID_REPO_URL:-main}"
+  [[ -z "${FDROID_INDEX_REFRESHED[$key]:-}" ]] || return 0
 
-  local -a user_args=()
-  local user_val
-  user_val="$(effective_target_user)"
-  [[ -n "$user_val" ]] && user_args=(-user "$user_val")
-  ANDROID_SERIAL="$DEVICE_SERIAL" izzyondroid_fdroidcl install "${user_args[@]}" "$CURRENT_PKG"
+  if [[ -z "$FDROID_REPO_URL" ]]
+  then
+    log_step "Updating F-Droid index"
+    fdroidcl update >&2 || return 1
+  else
+    ensure_fdroid_repo "$FDROID_REPO_URL" "$FDROID_REPO_FPR" || return 1
+    log_step "Updating the index of $FDROID_REPO_URL"
+    fdroidcl_repo "$FDROID_REPO_URL" update >&2 || return 1
+    unset 'FDROID_INDEX_VERIFIED[$FDROID_REPO_URL]'
+    fdroid_repo_verify "$FDROID_REPO_URL" "$FDROID_REPO_FPR" || return 1
+  fi
+  FDROID_INDEX_REFRESHED[$key]=1
 }
 
-# Downloads $pkg via `fdroidcl download` (or, when $izzy is non-empty, the
-# isolated IzzyOnDroid wrapper) -- fdroidcl's own cache, not declaroid's
+# Downloads $pkg via `fdroidcl download` -- from the repo $2 (with the
+# pinned fingerprint $3) through its isolated config, or from the main
+# F-Droid repo when $2 is empty -- fdroidcl's own cache, not declaroid's
 # ${CACHE_ROOT}, and no adb/device involvement at all (confirmed: fdroidcl's
 # own `download` command works fine with nothing connected, unlike `install`
 # -- it only tries to detect a device to pick the *best-matching* APK
@@ -1776,13 +2010,14 @@ install_izzyondroid() {
 # grepped out on its own regardless.
 fetch_fdroid_apk() {
   local pkg="$1"
-  local izzy="$2"
+  local repo_url="${2:-}"
+  local repo_fpr="${3:-}"
 
   local -a fdroidcl_cmd=(fdroidcl)
-  if [[ -n "$izzy" ]]
+  if [[ -n "$repo_url" ]]
   then
-    ensure_izzyondroid_repo
-    fdroidcl_cmd=(izzyondroid_fdroidcl)
+    ensure_fdroid_repo "$repo_url" "$repo_fpr" || return 1
+    fdroidcl_cmd=(fdroidcl_repo "$repo_url")
   fi
 
   local output
@@ -3615,27 +3850,12 @@ lock_entry() {
       [[ -n "$sha256" ]] || sha256="$(sha256_of_url "$url")" || return 1
       ;;
     fdroid|izzyondroid)
-      local izzy=""
-      repo_url='https://f-droid.org/repo'
-      if [[ "$CURRENT_STORE" == izzyondroid ]]
-      then
-        izzy=1
-        repo_url="$IZZYONDROID_REPO_URL"
-      fi
-      # Refresh the repo index once per run, so the lock pins the current
-      # version (and a fresh host has an index at all).
-      if [[ -z "${LOCK_INDEX_UPDATED[$CURRENT_STORE]:-}" ]]
-      then
-        log_step "Updating the $CURRENT_STORE index"
-        if [[ -n "$izzy" ]]
-        then
-          ensure_izzyondroid_repo && izzyondroid_fdroidcl update >&2
-        else
-          fdroidcl update >&2
-        fi || return 1
-        LOCK_INDEX_UPDATED[$CURRENT_STORE]=1
-      fi
-      path="$(fetch_fdroid_apk "$CURRENT_PKG" "$izzy")" || return 1
+      fdroid_resolve_repo "$CURRENT_STORE" "$CURRENT_FDROID_REPO" "$CURRENT_FDROID_FPR" || return 1
+      repo_url="${FDROID_REPO_URL:-$FDROID_MAIN_REPO_URL}"
+      # Refresh the repo index (once per run, so the lock pins the current
+      # version and a fresh host has an index at all).
+      fdroid_refresh_index || return 1
+      path="$(fetch_fdroid_apk "$CURRENT_PKG" "$FDROID_REPO_URL" "$FDROID_REPO_FPR")" || return 1
       url="$repo_url/$(basename -- "$path")"
       sha256="$(sha256sum "$path" | cut -d' ' -f1)"
       ;;
@@ -3757,11 +3977,10 @@ cmd_lock() {
   local -a rows
   mapfile -t rows < <(app_rows "$config")
   local apps='{}' row entry rc failures=0 locked=0 index=0
-  local -A LOCK_INDEX_UPDATED=()
-  local CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED
+  local CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR
   for row in "${rows[@]}"
   do
-    IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED <<< "$row"
+    IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR <<< "$row"
     index=$((index + 1))
     [[ -z "$CURRENT_PKG" || "$CURRENT_STATE_INSTALLED" == false ]] && continue
 
@@ -3850,11 +4069,8 @@ install_app() {
         gplay)
           install_gplay || rc=$?
           ;;
-        fdroid)
+        fdroid | izzyondroid)
           install_fdroid || rc=$?
-          ;;
-        izzyondroid)
-          install_izzyondroid || rc=$?
           ;;
         github)
           install_github || rc=$?
@@ -4550,7 +4766,7 @@ app_rows() {
   yq -r '(.store // "gplay") as $ds |
     (.profile // "") as $dp |
     .apps[] |
-    [.name, .pkg, (.store // $ds), (.repo // ""), (.asset // "\\.apk$"), (.path // ""), (.profile // $dp), (.url // ""), (.sha256 // ""), ((.state.installed == false) | not), (.state.disabled == true)] | join("'"$ROW_SEP"'")' "$config"
+    [.name, .pkg, (.store // $ds), (.repo // ""), (.asset // "\\.apk$"), (.path // ""), (.profile // $dp), (.url // ""), (.sha256 // ""), ((.state.installed == false) | not), (.state.disabled == true), ((.fdroid_repo | select(tag == "!!str")) // (.fdroid_repo | select(tag == "!!map") | (.url // "!invalid")) // ""), ((.fdroid_repo | select(tag == "!!map") | .fingerprint) // "")] | join("'"$ROW_SEP"'")' "$config"
 }
 
 # Calls app_fn (a zero-arg function; see install_app's comment) once per
@@ -4562,7 +4778,7 @@ for_each_app() {
   local app_fn="$2"
   local failures=0
 
-  while IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED <&3
+  while IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR <&3
   do
     # yq -r emits one blank line, not zero output, for `.apps[] | ... |
     # join(...)` over an empty/absent apps: list (same quirk documented on
@@ -4849,28 +5065,14 @@ cmd_apply() {
     check_gplay_deps
   fi
 
-  if printf '%s\n' "${stores[@]}" | grep -qx fdroid
-  then
+  local fd_store fd_url fd_fpr
+  while IFS="$ROW_SEP" read -r fd_store fd_url fd_fpr <&3
+  do
+    [[ -n "$fd_store" ]] || continue
     check_deps fdroidcl
-    if [[ -z "$FDROID_INDEX_UPDATED" ]]
-    then
-      log_step "Updating F-Droid index"
-      fdroidcl update
-      FDROID_INDEX_UPDATED=1
-    fi
-  fi
-
-  if printf '%s\n' "${stores[@]}" | grep -qx izzyondroid
-  then
-    check_deps fdroidcl
-    ensure_izzyondroid_repo
-    if [[ -z "$IZZYONDROID_INDEX_UPDATED" ]]
-    then
-      log_step "Updating IzzyOnDroid index"
-      izzyondroid_fdroidcl update
-      IZZYONDROID_INDEX_UPDATED=1
-    fi
-  fi
+    fdroid_resolve_repo "$fd_store" "$fd_url" "$fd_fpr" || return 2
+    fdroid_refresh_index || return 1
+  done 3< <(config_fdroid_repos "$config")
 
   if printf '%s\n' "${stores[@]}" | grep -qx github
   then
@@ -5750,13 +5952,30 @@ search_gplay() {
 # side needs a fix: prefixing with Go regexp's inline `(?i)` flag turns on
 # case-insensitive matching without otherwise changing how the rest of the
 # query is interpreted.
+#
+# $3 names the store of the rows (fdroid, or izzyondroid); $4/$5 the repo
+# URL and pinned fingerprint of a repo other than the main F-Droid one, which
+# is searched through its own isolated fdroidcl config -- nothing else is
+# enabled in it, so its results are naturally scoped to just that repo, no
+# per-result `fdroidcl show` filtering needed (unlike a naive approach
+# layered on the user's real, multi-repo fdroidcl config would require).
 search_fdroid() {
   local query="$1"
   local limit="$2"
+  local store="${3:-fdroid}"
+  local repo_url="${4:-}"
+  local repo_fpr="${5:-}"
   local count=0
 
+  local -a fdroidcl_cmd=(fdroidcl)
+  if [[ -n "$repo_url" ]]
+  then
+    ensure_fdroid_repo "$repo_url" "$repo_fpr" >&2 || return 1
+    fdroidcl_cmd=(fdroidcl_repo "$repo_url")
+  fi
+
   local -a lines
-  mapfile -t lines < <(fdroidcl search "(?i)$query" 2>/dev/null)
+  mapfile -t lines < <("${fdroidcl_cmd[@]}" search "(?i)$query" 2>/dev/null)
 
   local line pkg rest name
   for line in "${lines[@]}"
@@ -5776,52 +5995,53 @@ search_fdroid() {
     name="$rest"
     [[ "$rest" =~ ^(.*)\ -\ (.+)$ ]] && name="${BASH_REMATCH[1]}"
 
-    printf '%s\t%s\tfdroid\t\n' "$name" "$pkg"
+    printf '%s\t%s\t%s\t\n' "$name" "$pkg" "$store"
 
     count=$((count + 1))
   done
 }
 
-# Same shape as search_fdroid, but through izzyondroid_fdroidcl's isolated,
-# IzzyOnDroid-only config -- since nothing else is enabled there, results
-# are naturally scoped to just that repo, no per-result `fdroidcl show`
-# filtering needed (unlike a naive approach layered on the user's real,
-# multi-repo fdroidcl config would require).
+# IzzyOnDroid is the built-in third-party repo: search_fdroid through its
+# own isolated config.
 search_izzyondroid() {
-  local query="$1"
-  local limit="$2"
-  local count=0
+  search_fdroid "$1" "$2" izzyondroid "$IZZYONDROID_REPO_URL" "$IZZYONDROID_REPO_FPR"
+}
 
-  ensure_izzyondroid_repo >&2
+# Sets FDROID_REPO_URL/FDROID_REPO_FPR from --fdroid-repo/--fdroid-fingerprint
+# (SEARCH_FDROID_REPO/SEARCH_FDROID_FPR of search/add/download), which turn
+# `--store fdroid` (the default store "any" becomes fdroid) into a search of
+# that one repo. Returns 2 for a combination that makes no sense.
+resolve_search_fdroid_repo() {
+  local store_var="$1"
+  FDROID_REPO_URL=""
+  FDROID_REPO_FPR=""
 
-  local -a lines
-  mapfile -t lines < <(izzyondroid_fdroidcl search "(?i)$query" 2>/dev/null)
+  if [[ -z "$SEARCH_FDROID_REPO" ]]
+  then
+    if [[ -n "$SEARCH_FDROID_FPR" ]]
+    then
+      log_error "--fdroid-fingerprint needs --fdroid-repo"
+      return 2
+    fi
+    return 0
+  fi
 
-  local line pkg rest name
-  for line in "${lines[@]}"
-  do
-    [[ "$line" =~ ^[[:space:]] ]] && continue
-    [[ -z "$line" ]] && continue
-    [[ "$line" =~ ^([^[:space:]]+)[[:space:]]+(.*)$ ]] || continue
-
-    # Checked before printing, not after -- see search_fdroid's comment.
-    [[ $count -ge $limit ]] && break
-
-    pkg="${BASH_REMATCH[1]}"
-    rest="${BASH_REMATCH[2]}"
-
-    name="$rest"
-    [[ "$rest" =~ ^(.*)\ -\ (.+)$ ]] && name="${BASH_REMATCH[1]}"
-
-    printf '%s\t%s\tizzyondroid\t\n' "$name" "$pkg"
-
-    count=$((count + 1))
-  done
+  if [[ "${!store_var}" == any ]]
+  then
+    printf -v "$store_var" '%s' fdroid
+  fi
+  if [[ "${!store_var}" != fdroid ]]
+  then
+    log_error "--fdroid-repo only goes with --store fdroid"
+    return 2
+  fi
+  fdroid_resolve_repo fdroid "$SEARCH_FDROID_REPO" "$SEARCH_FDROID_FPR" || return 2
 }
 
 cmd_search() {
   local query=""
   local store="any"
+  local SEARCH_FDROID_REPO="" SEARCH_FDROID_FPR=""
   local limit=10
 
   while [[ -n "${1:-}" ]]
@@ -5830,6 +6050,16 @@ cmd_search() {
       -h|--help)
         usage
         return 0
+        ;;
+      --fdroid-repo)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        SEARCH_FDROID_REPO="$2"
+        shift 2
+        ;;
+      --fdroid-fingerprint)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        SEARCH_FDROID_FPR="$2"
+        shift 2
         ;;
       --store)
         require_flag_value "$1" "$#" || { usage >&2; return 2; }
@@ -5879,6 +6109,8 @@ cmd_search() {
       ;;
   esac
 
+  resolve_search_fdroid_repo store || return 2
+
   if [[ "$store" == gplay || "$store" == any ]]
   then
     check_deps gplaydl
@@ -5924,12 +6156,18 @@ cmd_search() {
 
   if [[ "$store" == fdroid || "$store" == any ]]
   then
-    log_step "Searching F-Droid for \"$query\""
-    mapfile -t rows < <(search_fdroid "$query" "$limit")
+    log_step "Searching ${FDROID_REPO_URL:-F-Droid} for \"$query\""
+    mapfile -t rows < <(search_fdroid "$query" "$limit" fdroid "$FDROID_REPO_URL" "$FDROID_REPO_FPR")
     for row in "${rows[@]}"
     do
       IFS=$'\t' read -r name pkg app_store _ <<< "$row"
-      all_rows+=("$(hyperlink "$(fdroid_app_url "$pkg")" "$name")"$'\t'"$pkg"$'\t'"$app_store")
+      # No app page to link to for a repo other than F-Droid's own.
+      if [[ -n "$FDROID_REPO_URL" ]]
+      then
+        all_rows+=("$name"$'\t'"$pkg"$'\t'"$app_store")
+      else
+        all_rows+=("$(hyperlink "$(fdroid_app_url "$pkg")" "$name")"$'\t'"$pkg"$'\t'"$app_store")
+      fi
     done
   fi
 
@@ -5983,8 +6221,8 @@ search_stores() {
 
   if [[ "$store" == fdroid || "$store" == any ]]
   then
-    log_step "Searching F-Droid for \"$query\""
-    mapfile -t rows < <(search_fdroid "$query" "$limit")
+    log_step "Searching ${FDROID_REPO_URL:-F-Droid} for \"$query\""
+    mapfile -t rows < <(search_fdroid "$query" "$limit" fdroid "$FDROID_REPO_URL" "$FDROID_REPO_FPR")
     for row in "${rows[@]}"
     do
       IFS=$'\t' read -r name pkg app_store _ <<< "$row"
@@ -6192,6 +6430,9 @@ add_app_to_config() {
   local name="$2"
   local pkg="$3"
   local store="$4"
+  # A F-Droid-format repo other than F-Droid's own (store fdroid only).
+  local repo_url="${5:-}"
+  local repo_fpr="${6:-}"
 
   # This yq (mikefarah/yq-go) has no jq-style `--arg NAME value` flag at
   # all -- confirmed the hard way (`Error: unknown flag: --arg`), after
@@ -6222,6 +6463,11 @@ add_app_to_config() {
     then
       printf '  store: %s\n' "$store"
     fi
+    if [[ -n "$repo_url" ]]
+    then
+      printf '  fdroid_repo:\n    url: %s\n' "$repo_url"
+      [[ -z "$repo_fpr" ]] || printf '    fingerprint: %s\n' "$repo_fpr"
+    fi
     return 0
   fi
 
@@ -6236,12 +6482,24 @@ add_app_to_config() {
       "$config"
   fi
 
+  if [[ -n "$repo_url" ]]
+  then
+    DECLAROID_PKG="$pkg" DECLAROID_REPO_URL="$repo_url" yq -i \
+      '(.apps[] | select(.pkg == env(DECLAROID_PKG)) | .fdroid_repo.url) = env(DECLAROID_REPO_URL)' "$config"
+    if [[ -n "$repo_fpr" ]]
+    then
+      DECLAROID_PKG="$pkg" DECLAROID_REPO_FPR="$repo_fpr" yq -i \
+        '(.apps[] | select(.pkg == env(DECLAROID_PKG)) | .fdroid_repo.fingerprint) = env(DECLAROID_REPO_FPR)' "$config"
+    fi
+  fi
+
   log_ok "Added $name ($pkg) to $config"
 }
 
 cmd_add() {
   local config="$DEFAULT_CONFIG"
   local store="any"
+  local SEARCH_FDROID_REPO="" SEARCH_FDROID_FPR=""
   local limit=10
   local query=""
   local DRY_RUN=""
@@ -6256,6 +6514,16 @@ cmd_add() {
       -c|--config)
         require_flag_value "$1" "$#" || { usage >&2; return 2; }
         config="$2"
+        shift 2
+        ;;
+      --fdroid-repo)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        SEARCH_FDROID_REPO="$2"
+        shift 2
+        ;;
+      --fdroid-fingerprint)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        SEARCH_FDROID_FPR="$2"
         shift 2
         ;;
       --store)
@@ -6305,6 +6573,8 @@ cmd_add() {
       ;;
   esac
 
+  resolve_search_fdroid_repo store || return 2
+
   if [[ ! -f "$config" ]]
   then
     log_error "Config file not found: $config"
@@ -6351,7 +6621,9 @@ cmd_add() {
     IFS=$'\t' read -r chosen_name chosen_pkg chosen_store <<< "$chosen"
   fi
 
-  add_app_to_config "$config" "$chosen_name" "$chosen_pkg" "$chosen_store"
+  local repo_url="" repo_fpr=""
+  [[ "$chosen_store" == fdroid ]] && repo_url="$FDROID_REPO_URL" && repo_fpr="$SEARCH_FDROID_FPR"
+  add_app_to_config "$config" "$chosen_name" "$chosen_pkg" "$chosen_store" "$repo_url" "$repo_fpr"
 }
 
 # `download`/`dl`/`fetch`: same search+pick flow as `add` (search_stores,
@@ -6371,6 +6643,7 @@ cmd_add() {
 # own download caching internally, out of declaroid's control.
 cmd_download() {
   local store="any"
+  local SEARCH_FDROID_REPO="" SEARCH_FDROID_FPR=""
   local limit=10
   local query=""
   local output="."
@@ -6383,6 +6656,16 @@ cmd_download() {
       -h|--help)
         usage
         return 0
+        ;;
+      --fdroid-repo)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        SEARCH_FDROID_REPO="$2"
+        shift 2
+        ;;
+      --fdroid-fingerprint)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        SEARCH_FDROID_FPR="$2"
+        shift 2
         ;;
       --store)
         require_flag_value "$1" "$#" || { usage >&2; return 2; }
@@ -6439,6 +6722,8 @@ cmd_download() {
       return 2
       ;;
   esac
+
+  resolve_search_fdroid_repo store || return 2
 
   check_deps fzf
 
@@ -6501,7 +6786,7 @@ cmd_download() {
       ;;
     fdroid)
       local path
-      if ! path="$(fetch_fdroid_apk "$chosen_pkg" "")"
+      if ! path="$(fetch_fdroid_apk "$chosen_pkg" "$FDROID_REPO_URL" "$FDROID_REPO_FPR")"
       then
         return 1
       fi
@@ -6509,7 +6794,7 @@ cmd_download() {
       ;;
     izzyondroid)
       local path
-      if ! path="$(fetch_fdroid_apk "$chosen_pkg" "1")"
+      if ! path="$(fetch_fdroid_apk "$chosen_pkg" "$IZZYONDROID_REPO_URL" "$IZZYONDROID_REPO_FPR")"
       then
         return 1
       fi
@@ -6774,7 +7059,7 @@ cmd_diff() {
   local -a devices
   mapfile -t devices <<< "$devices_raw"
 
-  local DEVICE_SERIAL CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED device_config
+  local DEVICE_SERIAL CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR device_config
   for DEVICE_SERIAL in "${devices[@]}"
   do
     log_step "Target device: $(format_target_device "$DEVICE_SERIAL")"
@@ -6787,7 +7072,7 @@ cmd_diff() {
     {
       printf 'NAME\tPKG\tSTORE\tSTATUS\n'
       {
-        while IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED <&3
+        while IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR <&3
         do
           # See for_each_app's comment on the same guard.
           [[ -z "$CURRENT_PKG" ]] && continue

@@ -102,6 +102,9 @@
                   pkgs.jq
                   # the Google Play login helper's pty
                   pkgs.python3
+                  # the signed F-Droid index jars of the fdroid_repo tests
+                  pkgs.openssl
+                  pkgs.unzip
                 ];
               }
               ''
@@ -128,6 +131,8 @@
               pkgs.python3
               pkgs.aapt
               pkgs.fdroidcl
+              pkgs.openssl
+              pkgs.unzip
               pkgs.fzf
 
               # Lint/format/test tooling

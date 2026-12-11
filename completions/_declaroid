@@ -126,6 +126,8 @@ _declaroid() {
         search)
           _arguments \
             '--store[Store(s) to search]:store:(gplay fdroid izzyondroid any)' \
+            '--fdroid-repo[Search another F-Droid-format repo (implies --store fdroid)]:url' \
+            '--fdroid-fingerprint[Signing certificate fingerprint to pin the --fdroid-repo index to]:sha256' \
             '(-l --limit)'{-l,--limit}'[Max results per store]:limit' \
             '(-k --dry-run --dryrun)'{-k,--dry-run,--dryrun}'[No-op -- this command is already read-only]' \
             '(-h --help)'{-h,--help}'[Show help]'
@@ -134,6 +136,8 @@ _declaroid() {
           _arguments \
             '(-c --config)'{-c,--config}'[Path to the apps YAML config]:file:_files' \
             '--store[Store(s) to search]:store:(gplay fdroid izzyondroid any)' \
+            '--fdroid-repo[Search another F-Droid-format repo (implies --store fdroid)]:url' \
+            '--fdroid-fingerprint[Signing certificate fingerprint to pin the --fdroid-repo index to]:sha256' \
             '(-l --limit)'{-l,--limit}'[Max results per store]:limit' \
             '(-k --dry-run --dryrun)'{-k,--dry-run,--dryrun}'[Print the YAML entry instead of writing it]' \
             '(-h --help)'{-h,--help}'[Show help]'
@@ -142,6 +146,8 @@ _declaroid() {
           _arguments \
             '(-o --output)'{-o,--output}'[Directory to save the downloaded APK(s) in]:directory:_files -/' \
             '--store[Store(s) to search]:store:(gplay fdroid izzyondroid any)' \
+            '--fdroid-repo[Search another F-Droid-format repo (implies --store fdroid)]:url' \
+            '--fdroid-fingerprint[Signing certificate fingerprint to pin the --fdroid-repo index to]:sha256' \
             '(-l --limit)'{-l,--limit}'[Max results per store]:limit' \
             '(-f --force-download)'{-f,--force-download}'[Re-download even if a cached copy exists (gplay only)]' \
             '(-k --dry-run --dryrun)'{-k,--dry-run,--dryrun}'[Print what would be downloaded instead of downloading]' \

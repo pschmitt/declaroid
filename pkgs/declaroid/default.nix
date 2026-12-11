@@ -18,6 +18,8 @@
   gplaydl,
   gplay-cli,
   fdroidcl,
+  openssl,
+  unzip,
   fzf,
 }:
 
@@ -59,6 +61,9 @@ stdenvNoCC.mkDerivation {
           gplaydl
           gplay-cli
           fdroidcl
+          # checks the signature of a third-party F-Droid repo's index
+          openssl
+          unzip
           fzf
         ]
       }

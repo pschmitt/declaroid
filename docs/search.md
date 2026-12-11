@@ -25,6 +25,11 @@ to the store listing (supported by kitty, wezterm, iTerm2, and VTE-based
 terminals like foot/gnome-terminal) -- the app name is the clickable text,
 there's no separate URL column.
 
+`--fdroid-repo URL` (with `--fdroid-fingerprint SHA256` to pin its index)
+searches one other F-Droid-format repo instead of F-Droid's own; it implies
+`--store fdroid`, and `add` writes the entry with a `fdroid_repo`. See
+[the fdroid_repo option](stores.md#fdroid-with-fdroid_repo-any-other-f-droid-format-repo).
+
 `--store` picks `gplay`, `fdroid`, `izzyondroid`, or `any` (default). `any`
 means gplay + fdroid -- `izzyondroid` is a separate, explicit opt-in (see
 [the izzyondroid store](stores.md#izzyondroid) for why), not folded into `any`.
