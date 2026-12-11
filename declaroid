@@ -5093,7 +5093,7 @@ normalize_settings() {
     (if .settings == null then [] else .settings end) |
     if type == "array" then .
     elif type == "object" then
-      if (keys - ["clock", "hostname", "raw"] | length) != 0 then error("unknown settings shorthand") else . end |
+      if (keys - ["clock", "hostname", "battery_percentage", "raw"] | length) != 0 then error("unknown settings shorthand") else . end |
       (if has("clock") then
         if .clock == "24h" then [{namespace:"system", key:"time_12_24", value:"24"}]
         elif .clock == "12h" then [{namespace:"system", key:"time_12_24", value:"12"}]
@@ -5103,6 +5103,11 @@ normalize_settings() {
         if (.hostname | type) == "string" and (.hostname | length) > 0 then
           [{namespace:"auto", key:"hostname", value:.hostname}]
         else error("settings.hostname must be a non-empty string") end
+      else [] end) +
+      (if has("battery_percentage") then
+        if (.battery_percentage | type) == "boolean" then
+          [{namespace:"system", key:"status_bar_show_battery_percent", value:(if .battery_percentage then "1" else "0" end)}]
+        else error("settings.battery_percentage must be true or false") end
       else [] end) +
       (if has("raw") then .raw | if type == "array" then . else error("settings.raw must be a list") end else [] end)
     else error("settings must be a map or list") end'
@@ -5124,7 +5129,7 @@ sync_settings() {
         (tostring | explode | all(.[]; . >= 32 and . != 127))) and
       ((.root == null) or (.root | type == "boolean")))' <<< "$normalized" >/dev/null
   then
-    log_error "Invalid settings: expected clock/hostname shorthands or raw namespace, key and value entries"
+    log_error "Invalid settings: expected supported shorthands or raw namespace, key and value entries"
     return 1
   fi
   [[ "$user" =~ ^[0-9]+$ ]] || { log_error "Invalid Android user"; return 1; }

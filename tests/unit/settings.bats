@@ -145,3 +145,17 @@ YAML
   run sync_settings "$config" device 0 ""
   [ "$status" -ne 0 ]
 }
+
+@test "battery percentage shorthand accepts booleans only" {
+  printf 'settings:\n  battery_percentage: true\n' > "$config"
+  run normalize_settings "$config"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.[0] | [.namespace, .key, .value] | join(" ")' <<< "$output")" = 'system status_bar_show_battery_percent 1' ]
+  printf 'settings:\n  battery_percentage: false\n' > "$config"
+  run normalize_settings "$config"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.[0].value' <<< "$output")" = 0 ]
+  printf 'settings:\n  battery_percentage: inside\n' > "$config"
+  run normalize_settings "$config"
+  [ "$status" -ne 0 ]
+}

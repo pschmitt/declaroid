@@ -10,7 +10,12 @@ changes without writing. Use the shorthands for common settings:
 settings:
   clock: 24h # or 12h
   hostname: mydevice01
+  battery_percentage: true
 ```
+
+`battery_percentage` enables the system's battery percentage display. Its
+placement is controlled by Android and the device manufacturer: some versions
+show it inside the icon, while others display it alongside the icon.
 
 For other SettingsProvider values, use `raw:`:
 
