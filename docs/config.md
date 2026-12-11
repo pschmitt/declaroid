@@ -2,29 +2,36 @@
 
 ## Android settings
 
-`settings:` declares Android SettingsProvider values. `apply` compares and
-updates each value for the current Android user, and checks the value again
-after writing it. `--dry-run` reports changes without writing. Imports are
-merged by namespace and key; the last entry wins.
+`settings:` declares Android settings. `apply` compares and updates each value
+for the current Android user, and checks it after writing. `--dry-run` reports
+changes without writing. Use the shorthands for common settings:
 
 ```yaml
 settings:
-  - namespace: system
-    key: time_12_24
-    value: "24" # or "12"
-  - namespace: global
-    key: adb_allowed_connection_time
-    value: "0" # never expire previously authorized ADB hosts
-  - namespace: auto
-    key: hostname
-    value: "my-phone"
+  clock: 24h # or 12h
+  hostname: mydevice01
 ```
+
+For other SettingsProvider values, use `raw:`:
+
+```yaml
+settings:
+  clock: 24h
+  raw:
+    - namespace: global
+      key: adb_allowed_connection_time
+      value: "0" # never expire previously authorized ADB hosts
+```
+
+The original list form remains supported. Imports merge by the underlying
+namespace and key, with the last entry winning, including across shorthand and
+raw forms. Within one map, raw entries take precedence over shorthands.
 
 Namespaces are `system`, `secure`, or `global`. Values are scalar strings,
 numbers or booleans. Some settings require elevated permissions; add
 `root: true` to an entry to run it through `su` on a rooted device. A failed
 write fails `apply`. Android versions and vendors may ignore a setting or
-interpret it differently even when it can be read back. `auto.hostname` sets
+interpret it differently even when it can be read back. `hostname` sets
 the Android device name and checks whether the network stack enables DHCP
 hostnames; it warns if it cannot confirm support. Vendors can override the
 hostname source, so this check does not prove what the DHCP server receives.

@@ -96,3 +96,52 @@ YAML
   [[ "$output" == *'Cannot confirm DHCP hostname support'* ]]
   [[ "$output" == *'Would update Android setting global.device_name'* ]]
 }
+
+@test "shorthand normalizes clock and hostname alongside raw entries" {
+  cat > "$config" <<'YAML'
+settings:
+  clock: 24h
+  hostname: mydevice01
+  raw:
+    - namespace: global
+      key: adb_allowed_connection_time
+      value: 0
+YAML
+  run normalize_settings "$config"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.[0].value' <<< "$output")" = 24 ]
+  [ "$(jq -r '.[1].key' <<< "$output")" = hostname ]
+  [ "$(jq -r '.[2].key' <<< "$output")" = adb_allowed_connection_time ]
+}
+
+@test "shorthand overrides raw imported clock and inherits hostname" {
+  cat > "$BATS_TEST_TMPDIR/base.yaml" <<'YAML'
+settings:
+  - namespace: system
+    key: time_12_24
+    value: "12"
+  - namespace: auto
+    key: hostname
+    value: shared-phone
+YAML
+  cat > "$config" <<'YAML'
+imports:
+  - base.yaml
+settings:
+  clock: 24h
+YAML
+  resolved="$(resolve_config "$config")"
+  [ "$(yq '.settings | length' "$resolved")" -eq 2 ]
+  [ "$(yq -r '.settings[] | select(.key == "time_12_24") | .value' "$resolved")" = 24 ]
+  [ "$(yq -r '.settings[] | select(.key == "hostname") | .value' "$resolved")" = shared-phone ]
+  rm -f "$resolved"
+}
+
+@test "invalid shorthand is rejected before contacting the device" {
+  printf 'settings:\n  clock: 25h\n' > "$config"
+  # Called indirectly if validation fails.
+  # shellcheck disable=SC2329
+  adb() { return 99; }
+  run sync_settings "$config" device 0 ""
+  [ "$status" -ne 0 ]
+}

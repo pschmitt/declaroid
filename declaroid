@@ -4403,7 +4403,7 @@ resolve_config() {
   # same convention as add_app_to_config's DECLAROID_NAME/DECLAROID_PKG)
   # rather than trying to inline a large array as a literal expression.
   local key merged_file
-  for key in apps modules profiles obtainium settings
+  for key in apps modules profiles obtainium
   do
     merged_file="$(mktemp --suffix=.yaml)"
     yq eval-all "[(.$key // [])[]]" "${IMPORT_FILES[@]}" "$config" > "$merged_file"
@@ -4432,14 +4432,33 @@ resolve_config() {
       yq -i 'reverse | unique_by(.pkg) | reverse' "$merged_file"
     fi
 
-    if [[ "$key" == settings ]]
-    then
-      yq -i 'reverse | unique_by([.namespace, .key]) | reverse' "$merged_file"
-    fi
-
     DECLAROID_MERGED_FILE="$merged_file" yq -i ".$key = load(strenv(DECLAROID_MERGED_FILE))" "$resolved"
     rm -f "$merged_file"
   done
+
+  # Normalize both forms before merging so either can override an import.
+  local settings_file settings_json settings_input has_settings=""
+  for settings_input in "${IMPORT_FILES[@]}" "$config"
+  do
+    [[ "$(yq -r 'has("settings")' "$settings_input")" == true ]] && has_settings=1
+  done
+  if [[ -n "$has_settings" ]]
+  then
+    check_deps jq
+    settings_file="$(mktemp --suffix=.yaml)"
+    settings_json="$(mktemp --suffix=.json)"
+    for settings_input in "${IMPORT_FILES[@]}" "$config"
+    do
+      if ! normalize_settings "$settings_input" >> "$settings_json"
+      then
+        rm -f "$settings_file" "$settings_json" "$resolved"
+        return 1
+      fi
+    done
+    jq -s 'add | reverse | unique_by([.namespace, .key]) | reverse' "$settings_json" | yq -p=json -o=yaml '.' > "$settings_file"
+    DECLAROID_MERGED_FILE="$settings_file" yq -i '.settings = load(strenv(DECLAROID_MERGED_FILE))' "$resolved"
+    rm -f "$settings_file" "$settings_json"
+  fi
 
   # A handful of scalar top-level settings use override semantics instead
   # (a device config's own value always wins if it sets the key at all;
@@ -5068,27 +5087,48 @@ print_install_plan() {
   } >&2
 }
 
+# Normalize shorthand settings to the same entries as the raw list.
+normalize_settings() {
+  yq -o=json '.' "$1" | jq -ce '
+    (if .settings == null then [] else .settings end) |
+    if type == "array" then .
+    elif type == "object" then
+      if (keys - ["clock", "hostname", "raw"] | length) != 0 then error("unknown settings shorthand") else . end |
+      (if has("clock") then
+        if .clock == "24h" then [{namespace:"system", key:"time_12_24", value:"24"}]
+        elif .clock == "12h" then [{namespace:"system", key:"time_12_24", value:"12"}]
+        else error("settings.clock must be 12h or 24h") end
+      else [] end) +
+      (if has("hostname") then
+        if (.hostname | type) == "string" and (.hostname | length) > 0 then
+          [{namespace:"auto", key:"hostname", value:.hostname}]
+        else error("settings.hostname must be a non-empty string") end
+      else [] end) +
+      (if has("raw") then .raw | if type == "array" then . else error("settings.raw must be a list") end else [] end)
+    else error("settings must be a map or list") end'
+}
+
 # Converge Android SettingsProvider values for the active Android user.
 # Values are never logged: some SettingsProvider keys contain private data.
 sync_settings() {
   local config="$1" device="$2" user="$3" dry_run="$4"
-  local namespace key value root current command rows rc=0
+  local namespace key value root current command rows normalized rc=0
   [[ "$(yq -r 'has("settings")' "$config")" == true ]] || return 0
-  if ! yq -o=json '.' "$config" | jq -e '
-    (.settings // []) | type == "array" and all(.[ ];
+  if ! normalized="$(normalize_settings "$config")" || ! jq -e '
+    type == "array" and all(.[ ];
       type == "object" and
       ((.namespace | IN("system", "secure", "global")) or
         (.namespace == "auto" and .key == "hostname")) and
       (.key | type == "string" and test("^[A-Za-z0-9_.-]+$")) and
       (.value | (type == "string" or type == "number" or type == "boolean") and
         (tostring | explode | all(.[]; . >= 32 and . != 127))) and
-      ((.root == null) or (.root | type == "boolean")))' >/dev/null
+      ((.root == null) or (.root | type == "boolean")))' <<< "$normalized" >/dev/null
   then
-    log_error "Invalid settings: expected a list of namespace, key and scalar value entries"
+    log_error "Invalid settings: expected clock/hostname shorthands or raw namespace, key and value entries"
     return 1
   fi
   [[ "$user" =~ ^[0-9]+$ ]] || { log_error "Invalid Android user"; return 1; }
-  rows="$(yq -r '(.settings // [])[] | [.namespace, .key, (.value | tostring), (.root == true)] | join("'"$ROW_SEP"'")' "$config")" || return 1
+  rows="$(jq -r --arg sep "$ROW_SEP" '.[] | [.namespace, .key, (.value | tostring), (.root == true | tostring)] | join($sep)' <<< "$normalized")" || return 1
   while IFS="$ROW_SEP" read -r namespace key value root <&3
   do
     [[ -z "$namespace$key$value$root" ]] && continue
