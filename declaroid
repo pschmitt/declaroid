@@ -1630,7 +1630,7 @@ install_splits() {
   local -a files
   local -a obb_files
 
-  mapfile -t files < <(find "$dir" -maxdepth 1 -iname '*.apk' | sort)
+  mapfile -t files < <(find -H "$dir" -maxdepth 1 -iname '*.apk' | sort)
 
   if [[ ${#files[@]} -eq 0 ]]
   then
@@ -1643,7 +1643,7 @@ install_splits() {
     return 1
   fi
 
-  mapfile -t obb_files < <(find "$dir" -maxdepth 1 -iname '*.obb')
+  mapfile -t obb_files < <(find -H "$dir" -maxdepth 1 -iname '*.obb')
   if [[ ${#obb_files[@]} -gt 0 ]]
   then
     log_warn "${#obb_files[@]} OBB/expansion file(s) are cached but not pushed automatically:"
@@ -1816,7 +1816,7 @@ install_local() {
 
   if [[ -d "$CURRENT_PATH" ]]
   then
-    mapfile -t apks < <(find "$CURRENT_PATH" -maxdepth 1 -iname '*.apk' | sort)
+    mapfile -t apks < <(find -H "$CURRENT_PATH" -maxdepth 1 -iname '*.apk' | sort)
   else
     # $CURRENT_PATH may be a plain file path or a glob pattern (e.g.
     # "/dir/*.apk"); routing both through find -name on the parent dir
@@ -1931,7 +1931,7 @@ fetch_github_release() {
 resolve_single_cached_apk() {
   local cache_dir="$1"
   local -a apks
-  mapfile -t apks < <(find "$cache_dir" -maxdepth 1 -iname '*.apk')
+  mapfile -t apks < <(find -H "$cache_dir" -maxdepth 1 -iname '*.apk')
 
   if [[ ${#apks[@]} -ne 1 ]]
   then
@@ -2209,7 +2209,7 @@ resolve_module_zip() {
 
       if [[ -d "$CURRENT_MODULE_PATH" ]]
       then
-        mapfile -t zips < <(find "$CURRENT_MODULE_PATH" -maxdepth 1 -iname '*.zip' | sort)
+        mapfile -t zips < <(find -H "$CURRENT_MODULE_PATH" -maxdepth 1 -iname '*.zip' | sort)
       else
         mapfile -t zips < <(find "$(dirname -- "$CURRENT_MODULE_PATH")" -maxdepth 1 -name "$(basename -- "$CURRENT_MODULE_PATH")" | sort)
       fi
@@ -2230,7 +2230,7 @@ resolve_module_zip() {
   esac
 
   local -a zips
-  mapfile -t zips < <(find "$cache_dir" -maxdepth 1 -iname '*.zip')
+  mapfile -t zips < <(find -H "$cache_dir" -maxdepth 1 -iname '*.zip')
 
   if [[ ${#zips[@]} -ne 1 ]]
   then
@@ -6497,7 +6497,7 @@ cmd_download() {
       then
         return 1
       fi
-      mapfile -t src_files < <(find "$cache_dir" -maxdepth 1 -iname '*.apk' | sort)
+      mapfile -t src_files < <(find -H "$cache_dir" -maxdepth 1 -iname '*.apk' | sort)
       ;;
     fdroid)
       local path
