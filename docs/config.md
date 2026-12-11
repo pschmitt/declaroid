@@ -1,5 +1,37 @@
 # Configuration
 
+## Android settings
+
+`settings:` declares Android SettingsProvider values. `apply` compares and
+updates each value for the current Android user, and checks the value again
+after writing it. `--dry-run` reports changes without writing. Imports are
+merged by namespace and key; the last entry wins.
+
+```yaml
+settings:
+  - namespace: system
+    key: time_12_24
+    value: "24" # or "12"
+  - namespace: global
+    key: adb_allowed_connection_time
+    value: "0" # never expire previously authorized ADB hosts
+  - namespace: auto
+    key: hostname
+    value: "my-phone"
+```
+
+Namespaces are `system`, `secure`, or `global`. Values are scalar strings,
+numbers or booleans. Some settings require elevated permissions; add
+`root: true` to an entry to run it through `su` on a rooted device. A failed
+write fails `apply`. Android versions and vendors may ignore a setting or
+interpret it differently even when it can be read back. `auto.hostname` sets
+the Android device name and checks whether the network stack enables DHCP
+hostnames; it warns if it cannot confirm support. Vendors can override the
+hostname source, so this check does not prove what the DHCP server receives.
+It does not change the ADB serial. Do not configure both `auto.hostname` and
+`global.device_name`, which refer to the same setting. An authorization timeout of zero keeps authorized keys valid
+indefinitely; it does not authorize new keys.
+
 ## Config resolution
 
 In order:
@@ -35,12 +67,13 @@ apps:
 ```
 
 Paths are relative to the file that references them. Each import's
-`apps:`/`modules:`/`profiles:`/`obtainium:` entries are merged in first (in
+`apps:`/`modules:`/`profiles:`/`obtainium:`/`settings:` entries are merged in first (in
 listed order), then the file's own. `modules:`/`profiles:`/`obtainium:` are
 pure concatenation -- listing the same module/profile/obtainium repo in both
-a shared file and the device file gives you two rows, not one. `apps:` is
-the one exception: entries are deduped by `pkg`, last occurrence wins
-outright (replacing every earlier one, not just adding alongside it) -- so a
+a shared file and the device file gives you two rows, not one. `apps:`
+entries are deduped by `pkg`, last occurrence wins
+outright (replacing every earlier one, not just adding alongside it); `settings:`
+deduplicates by namespace and key in the same way. This means a
 device's own `apps:` entry for a `pkg` it also gets from an import (e.g. its
 own `state: {installed: false}`) actually overrides the imported one,
 instead of producing two contradictory rows for the same app. An import can

@@ -1,0 +1,98 @@
+#!/usr/bin/env bats
+
+load helpers/load_declaroid
+
+setup() {
+  load_declaroid
+  config="$BATS_TEST_TMPDIR/settings.yaml"
+  cat > "$config" <<'YAML'
+settings:
+  - namespace: system
+    key: time_12_24
+    value: "24"
+YAML
+}
+
+@test "settings are compared and written with the selected user" {
+  # Called indirectly by sync_settings.
+  # shellcheck disable=SC2329
+  adb() {
+    case "$*" in
+      *' get '*) printf '12\n' ;;
+      *' put '*) printf '%s\n' "$*" >> "$BATS_TEST_TMPDIR/calls" ;;
+    esac
+  }
+  # The mock deliberately keeps the old value: readback must detect failure.
+  run sync_settings "$config" device 10 ""
+  [ "$status" -ne 0 ]
+  grep -q "settings --user '10' put 'system' 'time_12_24' '24'" "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "dry run does not write settings" {
+  # Called indirectly by sync_settings.
+  # shellcheck disable=SC2329
+  adb() {
+    case "$*" in
+      *' get '*) printf '12\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  run sync_settings "$config" device 0 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Would update Android setting system.time_12_24'* ]]
+}
+
+@test "invalid namespaces are rejected without adb" {
+  sed -i 's/namespace: system/namespace: bad/' "$config"
+  # Called indirectly if validation fails to reject the entry.
+  # shellcheck disable=SC2329
+  adb() { return 99; }
+  run sync_settings "$config" device 0 ""
+  [ "$status" -ne 0 ]
+}
+
+@test "imports merge settings by namespace and key with last value winning" {
+  cat > "$BATS_TEST_TMPDIR/base.yaml" <<'YAML'
+settings:
+  - namespace: system
+    key: time_12_24
+    value: "12"
+  - namespace: global
+    key: adb_allowed_connection_time
+    value: "0"
+YAML
+  cat > "$config" <<'YAML'
+imports:
+  - base.yaml
+settings:
+  - namespace: system
+    key: time_12_24
+    value: "24"
+YAML
+  resolved="$(resolve_config "$config")"
+  [ "$(yq '.settings | length' "$resolved")" -eq 2 ]
+  [ "$(yq -r '.settings[] | select(.key == "time_12_24") | .value' "$resolved")" = 24 ]
+  rm -f "$resolved"
+}
+
+@test "auto hostname resolves to the device name and warns when DHCP support is unknown" {
+  cat > "$config" <<'YAML'
+settings:
+  - namespace: auto
+    key: hostname
+    value: test-phone
+YAML
+  # Called indirectly by sync_settings.
+  # shellcheck disable=SC2329
+  adb() {
+    case "$*" in
+      *'cmd overlay lookup'*) return 1 ;;
+      *' get '*) printf 'old-name\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  run sync_settings "$config" device 0 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Cannot confirm DHCP hostname support'* ]]
+  [[ "$output" == *'Would update Android setting global.device_name'* ]]
+}

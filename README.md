@@ -33,6 +33,8 @@ is not declared.
 - **Root modules and Xposed**: installs APatch/Magisk modules and sets
   Vector/LSPosed module state and scope. See
   [Root modules and Xposed](docs/root-modules.md).
+- **Android settings**: declare settings such as the clock format and ADB
+  authorization timeout. See [Configuration](docs/config.md#android-settings).
 - **Obtainium tracking**: registers GitHub apps in Obtainium so they keep
   updating. See [Obtainium](docs/obtainium.md).
 - **Nix bundles**: `declaroid lock` pins APKs to a URL and sha256 (Play

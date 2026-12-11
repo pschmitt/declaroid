@@ -4403,7 +4403,7 @@ resolve_config() {
   # same convention as add_app_to_config's DECLAROID_NAME/DECLAROID_PKG)
   # rather than trying to inline a large array as a literal expression.
   local key merged_file
-  for key in apps modules profiles obtainium
+  for key in apps modules profiles obtainium settings
   do
     merged_file="$(mktemp --suffix=.yaml)"
     yq eval-all "[(.$key // [])[]]" "${IMPORT_FILES[@]}" "$config" > "$merged_file"
@@ -4430,6 +4430,11 @@ resolve_config() {
       # import/import/own-override-of-the-2nd resolves to import/import/
       # own-override, not own-override/import/import).
       yq -i 'reverse | unique_by(.pkg) | reverse' "$merged_file"
+    fi
+
+    if [[ "$key" == settings ]]
+    then
+      yq -i 'reverse | unique_by([.namespace, .key]) | reverse' "$merged_file"
     fi
 
     DECLAROID_MERGED_FILE="$merged_file" yq -i ".$key = load(strenv(DECLAROID_MERGED_FILE))" "$resolved"
@@ -5063,6 +5068,86 @@ print_install_plan() {
   } >&2
 }
 
+# Converge Android SettingsProvider values for the active Android user.
+# Values are never logged: some SettingsProvider keys contain private data.
+sync_settings() {
+  local config="$1" device="$2" user="$3" dry_run="$4"
+  local namespace key value root current command rows rc=0
+  [[ "$(yq -r 'has("settings")' "$config")" == true ]] || return 0
+  if ! yq -o=json '.' "$config" | jq -e '
+    (.settings // []) | type == "array" and all(.[ ];
+      type == "object" and
+      ((.namespace | IN("system", "secure", "global")) or
+        (.namespace == "auto" and .key == "hostname")) and
+      (.key | type == "string" and test("^[A-Za-z0-9_.-]+$")) and
+      (.value | (type == "string" or type == "number" or type == "boolean") and
+        (tostring | explode | all(.[]; . >= 32 and . != 127))) and
+      ((.root == null) or (.root | type == "boolean")))' >/dev/null
+  then
+    log_error "Invalid settings: expected a list of namespace, key and scalar value entries"
+    return 1
+  fi
+  [[ "$user" =~ ^[0-9]+$ ]] || { log_error "Invalid Android user"; return 1; }
+  rows="$(yq -r '(.settings // [])[] | [.namespace, .key, (.value | tostring), (.root == true)] | join("'"$ROW_SEP"'")' "$config")" || return 1
+  while IFS="$ROW_SEP" read -r namespace key value root <&3
+  do
+    [[ -z "$namespace$key$value$root" ]] && continue
+    if [[ "$namespace" == auto && "$key" == hostname ]]
+    then
+      # Modern Android uses the device name for DHCP only when its network
+      # stack enables that behavior. This probe does not alter overlays.
+      local hostname_support="" stack
+      for stack in com.android.networkstack com.google.android.networkstack
+      do
+        hostname_support="$(adb -s "$device" shell "cmd overlay lookup '$stack' '$stack:bool/config_dhcp_client_hostname'" </dev/null 2>/dev/null | tr -d '\r')" || true
+        [[ "$hostname_support" == true ]] && break
+      done
+      if [[ "$hostname_support" != true ]]
+      then
+        log_warn "Cannot confirm DHCP hostname support; setting Android device name only"
+      fi
+      namespace=global
+      key=device_name
+    fi
+    if [[ ! "$namespace" =~ ^(system|secure|global)$ || ! "$key" =~ ^[a-zA-Z0-9_.-]+$ || ( "$root" != true && "$root" != false ) ]]
+    then
+      log_error "Invalid settings entry (namespace, key or root)"
+      rc=1
+      continue
+    fi
+    command="settings --user '$user' get '$namespace' '$key'"
+    if [[ "$root" == true ]]
+    then
+      current="$(run_root_shell "$device" "$command")" || { log_error "Cannot read $namespace.$key as root"; rc=1; continue; }
+    else
+      current="$(adb -s "$device" shell "$command" </dev/null | tr -d '\r')" || { log_error "Cannot read $namespace.$key"; rc=1; continue; }
+    fi
+    [[ "$current" == "$value" ]] && continue
+    if [[ -n "$dry_run" ]]
+    then
+      log_step "Would update Android setting $namespace.$key"
+      continue
+    fi
+    command="settings --user '$user' put '$namespace' '$key' '$(shell_escape_single_quoted "$value")'"
+    if [[ "$root" == true ]]
+    then
+      run_root_shell "$device" "$command" >/dev/null || { log_error "Cannot write $namespace.$key as root"; rc=1; continue; }
+      current="$(run_root_shell "$device" "settings --user '$user' get '$namespace' '$key'")" || { rc=1; continue; }
+    else
+      adb -s "$device" shell "$command" </dev/null >/dev/null || { log_error "Cannot write $namespace.$key"; rc=1; continue; }
+      current="$(adb -s "$device" shell "settings --user '$user' get '$namespace' '$key'" </dev/null | tr -d '\r')" || { rc=1; continue; }
+    fi
+    if [[ "$current" != "$value" ]]
+    then
+      log_error "Android setting $namespace.$key did not retain the requested value"
+      rc=1
+    else
+      log_ok "Updated Android setting $namespace.$key"
+    fi
+  done 3<<< "$rows"
+  return "$rc"
+}
+
 cmd_apply() {
   local -a orig_args=("$@")
   local config="$DEFAULT_CONFIG"
@@ -5272,6 +5357,7 @@ cmd_apply() {
   [[ "$(yq -r '[.apps[] | select(.obtainium == true)] | length > 0' "$config")" == true ]] && obtainium_needed=1
   [[ -n "$obtainium_needed" ]] && check_deps jq
   config_has_conditions "$config" && check_deps jq
+  [[ "$(yq -r 'has("settings")' "$config")" == true ]] && check_deps jq
 
   local DEVICE_SERIAL TARGET_USER ROOT_FRAMEWORK overall_rc=0
   local -a PLAN_PENDING MODULE_PLAN_PENDING REMOVAL_PLAN_PENDING MODULE_REMOVAL_PLAN_PENDING
@@ -5316,6 +5402,11 @@ cmd_apply() {
     then
       overall_rc=1
       continue
+    fi
+
+    if ! sync_settings "$device_config" "$DEVICE_SERIAL" "$TARGET_USER" "$DRY_RUN"
+    then
+      overall_rc=1
     fi
 
     device_modules_changed_before="$MODULES_CHANGED_COUNT"
