@@ -250,6 +250,8 @@ ${C_BOLD}Options:${C_RESET}
       ${C_YELLOW}--fdroid-fingerprint SHA256${C_RESET}
                           (search, add, download) Signing certificate fingerprint to pin
                           the --fdroid-repo index to
+      ${C_YELLOW}--abi ABI[,ABI...]${C_RESET}  (download) CPU ABIs to pick an F-Droid build for (default: the
+                          connected device's); apply/lock take the config's abi: instead
   ${C_YELLOW}-l, --limit N${C_RESET}          (search, add, download) Max results per store (default: 10)
       ${C_YELLOW}--sort-by KEY${C_RESET}       (diff, devices) Sort output, case-insensitively.
                           diff: name (default) or pkg. devices: serial
@@ -362,6 +364,14 @@ ${C_BOLD}Config schema:${C_RESET}
   enforce: true|false                         # optional, default false (apply only); equivalent
                                                # to always passing --enforce. The CLI flag and
                                                # this OR together.
+  abi: <abi>|[<abi>, ...]                     # optional, e.g. arm64-v8a or [arm64-v8a,
+                                               # armeabi-v7a] (ordered preference); cascades in
+                                               # from imports: like store:. The CPU ABI(s) of
+                                               # the device this config is for: picks the build
+                                               # of F-Droid/IzzyOnDroid/fdroid_repo apps with
+                                               # per-ABI builds (lock needs it for those; apply
+                                               # uses it instead of asking the device) and the
+                                               # architecture of Play downloads (gplaydl).
   grant_permissions: true|false               # optional, default false (apply only); equivalent
                                                # to always passing -g/--grant-permissions. The
                                                # CLI flag and this OR together. No effect on
@@ -409,6 +419,7 @@ ${C_BOLD}Config schema:${C_RESET}
       pkg: <package id>
       store: gplay|fdroid|izzyondroid|github|local|url  # optional, overrides the top-level default
       repo: <owner>/<repo>          # required when store is github
+      abi: <abi>|[<abi>, ...]       # optional; overrides the top-level abi: for this app
       fdroid_repo:                  # optional (store: fdroid only); another F-Droid-format
         url: <http(s) URL>          # repo instead of F-Droid's own, e.g.
         fingerprint: <sha256>       # https://app.futo.org/fdroid/repo. The index is checked
@@ -1485,7 +1496,7 @@ fetch_app() {
       exit 0
     fi
 
-    if ! gplay_download "$CURRENT_PKG" "$cache_dir"
+    if ! gplay_download "$CURRENT_PKG" "$cache_dir" "" "$(gplay_arch_for_abis "$(current_abis)")"
     then
       log_error "Failed to download $CURRENT_PKG"
       exit 1
@@ -1690,6 +1701,19 @@ install_gplay() {
 install_fdroid() {
   fdroid_resolve_repo "$CURRENT_STORE" "$CURRENT_FDROID_REPO" "$CURRENT_FDROID_FPR" || return 1
 
+  # An abi (the app's, else the config's) is installed from the APK
+  # declaroid picks for it; without one fdroidcl picks, by the device.
+  local abis
+  abis="$(current_abis)"
+  if [[ -n "$abis" ]]
+  then
+    local fetched path
+    fetched="$(fetch_fdroid_apk "$CURRENT_PKG" "$FDROID_REPO_URL" "$FDROID_REPO_FPR" "$abis")" || return 1
+    IFS=$'\t' read -r path _ <<< "$fetched"
+    install_apk_files "" "$path"
+    return
+  fi
+
   local -a user_args=() fdroidcl_cmd=(fdroidcl)
   local user_val
   user_val="$(effective_target_user)"
@@ -1703,7 +1727,6 @@ install_fdroid() {
   ANDROID_SERIAL="$DEVICE_SERIAL" "${fdroidcl_cmd[@]}" install "${user_args[@]}" "$CURRENT_PKG"
 }
 
-FDROID_MAIN_REPO_URL='https://f-droid.org/repo'
 IZZYONDROID_REPO_URL='https://apt.izzysoft.de/fdroid/repo'
 # SHA-256 of IzzyOnDroid's index signing certificate.
 IZZYONDROID_REPO_FPR='3bf0d6abfeae2f401707b6d966be743bf0eee49c2561b9ba39073711f628937a'
@@ -1978,66 +2001,195 @@ fdroid_refresh_index() {
   FDROID_INDEX_REFRESHED[$key]=1
 }
 
-# Downloads $pkg via `fdroidcl download` -- from the repo $2 (with the
-# pinned fingerprint $3) through its isolated config, or from the main
-# F-Droid repo when $2 is empty -- fdroidcl's own cache, not declaroid's
-# ${CACHE_ROOT}, and no adb/device involvement at all (confirmed: fdroidcl's
-# own `download` command works fine with nothing connected, unlike `install`
-# -- it only tries to detect a device to pick the *best-matching* APK
-# variant, and swallows the error if none is found). Used by `download`,
-# which never installs anything.
-#
-# `fdroidcl download`'s own progress bar goes to *its* stdout, not stderr
-# (confirmed empirically), same class of noise as gplaydl's -- and unlike
-# fetch_app (which never needs to read gplaydl's stdout at all), the actual
-# data this function needs -- fdroidcl's own final "APK available in
-# <path>" line -- is *also* on that same stdout, mixed in with the
-# progress noise. Both streams are fully captured (2>&1) and parsed
-# afterward rather than shown live -- **do not** be tempted to
-# `| tee /dev/stderr` here for a live progress bar: confirmed as a real,
-# reproducible corruption bug when the *whole script's* own stderr is
-# itself redirected to a regular file (any non-interactive/logged/piped
-# invocation, not just tests) -- `tee`'s `open("/dev/stderr")` resolves to
-# a *new*, independently-offset open of the same underlying file rather
-# than reusing the shell's existing fd 2, so its writes and the rest of
-# the script's own subsequent stderr writes silently overwrite/interleave
-# each other's bytes at the OS level. Reproduced with a two-line isolated
-# repro (`echo marker >&2; out="$(cmd | tee /dev/stderr)"; echo marker
-# >&2`, redirected to a file): the first marker and parts of the piped
-# output vanished/scrambled. Plain `2>&1` capture has none of this risk.
-# Progress updates are `\r`-separated, not `\n` (confirmed empirically) --
-# `tr '\r' '\n'` first, so the final "APK available in ..." line can be
-# grepped out on its own regardless.
+# The CPU ABIs (an ordered preference list, "arm64-v8a,armeabi-v7a") apps
+# are picked and installed for: the top-level `abi:` of the config (a string
+# or a list; cascades in from `imports:` like `store:`), overridden by an
+# app's own `abi:`. Without either, `apply` leaves the choice to the
+# connected device (fdroidcl install, Play) and `lock`/`download` can only
+# serve apps that have a single build. Sets CONFIG_ABI (comma-separated) and
+# GPLAY_LOCK_ARCH. Returns 2 for a value that is no ABI name.
+CONFIG_ABI=""
+
+normalize_abis() {
+  local raw="${1// /}" abi
+  local -a list
+  [[ -n "$raw" ]] || return 0
+  IFS=, read -r -a list <<< "$raw"
+  for abi in "${list[@]}"
+  do
+    if [[ ! "$abi" =~ ^[A-Za-z0-9_-]+$ ]]
+    then
+      log_error "Invalid abi '$abi' (expected e.g. arm64-v8a, armeabi-v7a, x86_64)"
+      return 1
+    fi
+  done
+  printf '%s\n' "$raw"
+}
+
+set_config_abi() {
+  local config="$1" value
+  CONFIG_ABI=""
+  [[ -f "$config" ]] || return 0
+  value="$(yq -r '((.abi | select(tag == "!!str")) // (.abi | select(tag == "!!seq") | join(","))) // ""' "$config")"
+  CONFIG_ABI="$(normalize_abis "$value")" || return 2
+  GPLAY_LOCK_ARCH="$(gplay_arch_for_abis "$CONFIG_ABI")"
+  [[ -n "$GPLAY_LOCK_ARCH" ]] || GPLAY_LOCK_ARCH=arm64
+}
+
+# The ABIs of the app being processed: its own, else the config's.
+current_abis() {
+  printf '%s\n' "${CURRENT_ABI:-$CONFIG_ABI}"
+}
+
+# The ABI list a connected device supports, in its own preference order.
+device_abis() {
+  local serial="$1" abis
+  abis="$(adb -s "$serial" shell getprop ro.product.cpu.abilist < /dev/null 2>/dev/null | tr -d '\r')"
+  [[ -n "$abis" ]] || abis="$(adb -s "$serial" shell getprop ro.product.cpu.abi < /dev/null 2>/dev/null | tr -d '\r')"
+  printf '%s\n' "$abis"
+}
+
+# gplaydl's architecture name for the first of the ABIs (nothing if none).
+gplay_arch_for_abis() {
+  case "${1%%,*}" in
+    arm64-v8a) printf 'arm64\n' ;;
+    armeabi-v7a | armeabi) printf 'armv7\n' ;;
+    x86 | x86_64) printf 'x86\n' ;;
+  esac
+}
+
+# The index jars fdroidcl holds for the repo $1 (empty: F-Droid's own, i.e.
+# every enabled repo of the user's fdroidcl config), one path per line.
+fdroid_index_jars() {
+  local url="$1"
+  if [[ -n "$url" ]]
+  then
+    printf '%s\n' "$(fdroid_repo_dir "$url")/config/fdroidcl/$(fdroid_repo_slug "$url").jar"
+    return 0
+  fi
+  fdroidcl repo 2>/dev/null | awk -v dir="${XDG_CONFIG_HOME:-$HOME/.config}/fdroidcl" '
+    /^Name: / { name = substr($0, 7) }
+    /^Enabled: yes/ { print dir "/" name ".jar" }'
+}
+
+# Picks the APK of $1 from the index of the repo $2 (empty: F-Droid) for the
+# ABIs $3, the way fdroidcl does for a device (the newest build at or below
+# the suggested version code that runs on the ABIs, else the newest that
+# does), which fdroidcl cannot do without a device. Prints one row, tab
+# separated: repo address, apk name, hash, hash type, version code; or
+# "NEEDABI <abis>" when no ABI was given but the newest build has native
+# code (so the choice depends on it), "NONE" when no build fits, nothing
+# when the index does not have the app.
+fdroid_pick_apk() {
+  local pkg="$1" url="$2" abis="$3" jar cands=""
+  local -a jars
+  mapfile -t jars < <(fdroid_index_jars "$url")
+  for jar in "${jars[@]}"
+  do
+    [[ -f "$jar" ]] || continue
+    cands+="$(unzip -p "$jar" index-v1.json | jq -c --arg p "$pkg" '
+      .repo.address as $r
+      | ([.apps[] | select(.packageName == $p) | .suggestedVersionCode // "0" | tonumber] | first // 0) as $s
+      | (.packages[$p] // [])[]
+      | {r: $r, s: $s, vc: (.versionCode | tonumber), name: .apkName, hash: .hash, ht: (.hashType // "sha256"), abi: (.nativecode // [])}')"$'\n'
+  done
+  [[ -n "${cands//$'\n'/}" ]] || return 0
+
+  jq -rs --arg abis "$abis" '
+    ($abis | split(",") | map(select(. != ""))) as $want
+    | def ok: (.abi | length) == 0 or any(.abi[]; . as $a | $want | index($a) != null);
+      def row: [.r, .name, .hash, .ht, (.vc | tostring)] | join("\t");
+      sort_by(-.vc) as $all
+      | ($all | map(.s) | max) as $sug
+      | def pick(f): ($all | map(select(f and .vc <= $sug)) | first) // ($all | map(select(f)) | first);
+      if ($want | length) == 0 then
+        (pick(true)) as $c
+        | if $c == null then empty
+          elif ($c.abi | length) > 0 then "NEEDABI " + ($c.abi | join(","))
+          else ($c | row) end
+      else
+        (pick(ok)) as $c | if $c == null then "NONE" else ($c | row) end
+      end' <<< "$cands"
+}
+
+# Downloads $1 (an APK name served by the repo base $2, sha256 $3) into
+# ${CACHE_ROOT}/fdroid-apks/ unless the file is there with that hash, and
+# prints its path.
+fdroid_download_apk() {
+  local pkg="$1" url="$2" sha256="$3" dir file
+  dir="$CACHE_ROOT/fdroid-apks"
+  file="$dir/$(basename -- "$url")"
+  mkdir -p "$dir"
+
+  if [[ -f "$file" ]] && verify_sha256 "$file" "$sha256" "$pkg" 2>/dev/null
+  then
+    printf '%s\n' "$file"
+    return 0
+  fi
+
+  log_step "Downloading $url" >&2
+  if ! curl --fail --silent --show-error --location --output "$file.part" "$url" >&2
+  then
+    rm -f "$file.part"
+    log_error "Failed to download $url"
+    return 1
+  fi
+  if ! verify_sha256 "$file.part" "$sha256" "$pkg" >&2
+  then
+    rm -f "$file.part"
+    return 1
+  fi
+  mv -f "$file.part" "$file"
+  printf '%s\n' "$file"
+}
+
+# Downloads the APK of $1 from the repo $2 (with the pinned fingerprint $3;
+# empty: F-Droid's own) that fits the ABIs $4, and prints "path<TAB>url".
+# fdroidcl's own `download` is not used: without a connected device it
+# takes the newest build whatever its native code, which for an app with
+# per-ABI builds is an x86 one on an x86 host. The index fdroidcl keeps is
+# read instead (see fdroid_pick_apk) and the file is checked against the
+# index's sha256. No network or adb involvement beyond the download. Used
+# by `lock`, `download` and, when an abi is configured, `apply`.
 fetch_fdroid_apk() {
   local pkg="$1"
   local repo_url="${2:-}"
   local repo_fpr="${3:-}"
+  local abis="${4:-}"
 
-  local -a fdroidcl_cmd=(fdroidcl)
   if [[ -n "$repo_url" ]]
   then
     ensure_fdroid_repo "$repo_url" "$repo_fpr" || return 1
-    fdroidcl_cmd=(fdroidcl_repo "$repo_url")
   fi
 
-  local output
-  if ! output="$("${fdroidcl_cmd[@]}" download "$pkg" 2>&1)"
+  local picked
+  picked="$(fdroid_pick_apk "$pkg" "$repo_url" "$abis")" || return 1
+  case "$picked" in
+    "")
+      log_error "$pkg is not in the index of ${repo_url:-F-Droid} (try \`fdroidcl update\`)"
+      return 1
+      ;;
+    NEEDABI*)
+      log_error "$pkg has per-ABI builds (${picked#NEEDABI }): set the top-level abi: of the config (e.g. abi: arm64-v8a), an abi: on the app, or --abi"
+      return 1
+      ;;
+    NONE)
+      log_error "$pkg has no build for the ABI(s) ${abis}"
+      return 1
+      ;;
+  esac
+
+  local base apk hash hash_type version_code url path
+  IFS=$'\t' read -r base apk hash hash_type version_code <<< "$picked"
+  if [[ "${hash_type,,}" != sha256 ]]
   then
-    log_error "Failed to download $pkg"
-    printf '%s\n' "$output" >&2
+    log_error "$pkg: the index has a $hash_type hash for $apk, declaroid needs sha256"
     return 1
   fi
-
-  local path
-  path="$(tr '\r' '\n' <<< "$output" | sed -n 's/^APK available in //p' | tail -1)"
-
-  if [[ -z "$path" || ! -e "$path" ]]
-  then
-    log_error "Could not determine downloaded APK path for $pkg"
-    return 1
-  fi
-
-  printf '%s\n' "$path"
+  # The repo's configured URL, else the address its index claims.
+  url="${repo_url:-${base%/}}/$apk"
+  path="$(fdroid_download_apk "$pkg" "$url" "$hash")" || return 1
+  printf '%s\t%s\n' "$path" "$url"
 }
 
 install_local() {
@@ -3776,11 +3928,15 @@ cmd_fetch() {
 # version code and arch are unchanged since $LOCK_PREVIOUS is not
 # downloaded again.
 lock_entry() {
-  local url="" sha256="" version="" asset digest path repo_url
+  local url="" sha256="" version="" asset digest path
 
   case "$CURRENT_STORE" in
     gplay)
       local version_code prev_vc prev_arch prev_backend hash backend
+      # The architecture of the app's abi, else of the config's.
+      local GPLAY_LOCK_ARCH="$GPLAY_LOCK_ARCH" app_arch
+      app_arch="$(gplay_arch_for_abis "$(current_abis)")"
+      [[ -z "$app_arch" ]] || GPLAY_LOCK_ARCH="$app_arch"
       backend="$(gplay_backend)"
       version_code="$(gplay_current_version_code "$CURRENT_PKG")"
       if [[ ! "$version_code" =~ ^[0-9]+$ ]]
@@ -3851,12 +4007,12 @@ lock_entry() {
       ;;
     fdroid|izzyondroid)
       fdroid_resolve_repo "$CURRENT_STORE" "$CURRENT_FDROID_REPO" "$CURRENT_FDROID_FPR" || return 1
-      repo_url="${FDROID_REPO_URL:-$FDROID_MAIN_REPO_URL}"
       # Refresh the repo index (once per run, so the lock pins the current
       # version and a fresh host has an index at all).
       fdroid_refresh_index || return 1
-      path="$(fetch_fdroid_apk "$CURRENT_PKG" "$FDROID_REPO_URL" "$FDROID_REPO_FPR")" || return 1
-      url="$repo_url/$(basename -- "$path")"
+      local fetched
+      fetched="$(fetch_fdroid_apk "$CURRENT_PKG" "$FDROID_REPO_URL" "$FDROID_REPO_FPR" "$(current_abis)")" || return 1
+      IFS=$'\t' read -r path url <<< "$fetched"
       sha256="$(sha256sum "$path" | cut -d' ' -f1)"
       ;;
     local)
@@ -3964,6 +4120,7 @@ cmd_lock() {
   [[ -n "$output" ]] || output="$(lock_file_for "$source_config")"
 
   set_gplay_backend "$config" || return 2
+  set_config_abi "$config" || return 2
   if config_stores "$config" | grep -qx gplay
   then
     check_gplay_deps
@@ -3977,10 +4134,10 @@ cmd_lock() {
   local -a rows
   mapfile -t rows < <(app_rows "$config")
   local apps='{}' row entry rc failures=0 locked=0 index=0
-  local CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR
+  local CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR CURRENT_ABI
   for row in "${rows[@]}"
   do
-    IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR <<< "$row"
+    IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR CURRENT_ABI <<< "$row"
     index=$((index + 1))
     [[ -z "$CURRENT_PKG" || "$CURRENT_STATE_INSTALLED" == false ]] && continue
 
@@ -4307,7 +4464,7 @@ resolve_config() {
   # input text" -- yq's expression language, unlike YAML itself, has no
   # bare-unquoted-string literal syntax).
   local scalar_key has_own has_import has_meta chosen_file imp_val_file imp
-  for scalar_key in enforce grant_permissions store obtainium_auto_track gplay_backend
+  for scalar_key in enforce grant_permissions store obtainium_auto_track gplay_backend abi
   do
     has_own="$(yq -r "has(\"$scalar_key\")" "$config")"
     [[ "$has_own" == true ]] && continue
@@ -4766,7 +4923,7 @@ app_rows() {
   yq -r '(.store // "gplay") as $ds |
     (.profile // "") as $dp |
     .apps[] |
-    [.name, .pkg, (.store // $ds), (.repo // ""), (.asset // "\\.apk$"), (.path // ""), (.profile // $dp), (.url // ""), (.sha256 // ""), ((.state.installed == false) | not), (.state.disabled == true), ((.fdroid_repo | select(tag == "!!str")) // (.fdroid_repo | select(tag == "!!map") | (.url // "!invalid")) // ""), ((.fdroid_repo | select(tag == "!!map") | .fingerprint) // "")] | join("'"$ROW_SEP"'")' "$config"
+    [.name, .pkg, (.store // $ds), (.repo // ""), (.asset // "\\.apk$"), (.path // ""), (.profile // $dp), (.url // ""), (.sha256 // ""), ((.state.installed == false) | not), (.state.disabled == true), ((.fdroid_repo | select(tag == "!!str")) // (.fdroid_repo | select(tag == "!!map") | (.url // "!invalid")) // ""), ((.fdroid_repo | select(tag == "!!map") | .fingerprint) // ""), ((.abi | select(tag == "!!str")) // (.abi | select(tag == "!!seq") | join(",")) // "")] | join("'"$ROW_SEP"'")' "$config"
 }
 
 # Calls app_fn (a zero-arg function; see install_app's comment) once per
@@ -4778,7 +4935,7 @@ for_each_app() {
   local app_fn="$2"
   local failures=0
 
-  while IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR <&3
+  while IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR CURRENT_ABI <&3
   do
     # yq -r emits one blank line, not zero output, for `.apps[] | ... |
     # join(...)` over an empty/absent apps: list (same quirk documented on
@@ -5055,6 +5212,7 @@ cmd_apply() {
   mapfile -t devices <<< "$devices_raw"
 
   load_profile_aliases "$config"
+  set_config_abi "$config" || return 2
 
   local -a stores
   mapfile -t stores < <(config_stores "$config")
@@ -6643,6 +6801,7 @@ cmd_add() {
 # own download caching internally, out of declaroid's control.
 cmd_download() {
   local store="any"
+  local abis=""
   local SEARCH_FDROID_REPO="" SEARCH_FDROID_FPR=""
   local limit=10
   local query=""
@@ -6656,6 +6815,11 @@ cmd_download() {
       -h|--help)
         usage
         return 0
+        ;;
+      --abi)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        abis="$(normalize_abis "$2")" || return 2
+        shift 2
         ;;
       --fdroid-repo)
         require_flag_value "$1" "$#" || { usage >&2; return 2; }
@@ -6773,6 +6937,17 @@ cmd_download() {
 
   mkdir -p "$output"
 
+  # No --abi: what the one connected device (if any) supports.
+  if [[ -z "$abis" ]]
+  then
+    local -a device_lines
+    mapfile -t device_lines < <(list_device_lines)
+    if [[ ${#device_lines[@]} -eq 1 ]]
+    then
+      abis="$(device_abis "${device_lines[0]%%[[:space:]]*}")"
+    fi
+  fi
+
   local -a src_files=()
   case "$chosen_store" in
     gplay)
@@ -6785,19 +6960,21 @@ cmd_download() {
       mapfile -t src_files < <(find -H "$cache_dir" -maxdepth 1 -iname '*.apk' | sort)
       ;;
     fdroid)
-      local path
-      if ! path="$(fetch_fdroid_apk "$chosen_pkg" "$FDROID_REPO_URL" "$FDROID_REPO_FPR")"
+      local path fetched
+      if ! fetched="$(fetch_fdroid_apk "$chosen_pkg" "$FDROID_REPO_URL" "$FDROID_REPO_FPR" "$abis")"
       then
         return 1
       fi
+      IFS=$'\t' read -r path _ <<< "$fetched"
       src_files=("$path")
       ;;
     izzyondroid)
-      local path
-      if ! path="$(fetch_fdroid_apk "$chosen_pkg" "$IZZYONDROID_REPO_URL" "$IZZYONDROID_REPO_FPR")"
+      local path fetched
+      if ! fetched="$(fetch_fdroid_apk "$chosen_pkg" "$IZZYONDROID_REPO_URL" "$IZZYONDROID_REPO_FPR" "$abis")"
       then
         return 1
       fi
+      IFS=$'\t' read -r path _ <<< "$fetched"
       src_files=("$path")
       ;;
   esac
@@ -7059,7 +7236,7 @@ cmd_diff() {
   local -a devices
   mapfile -t devices <<< "$devices_raw"
 
-  local DEVICE_SERIAL CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR device_config
+  local DEVICE_SERIAL CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR CURRENT_ABI device_config
   for DEVICE_SERIAL in "${devices[@]}"
   do
     log_step "Target device: $(format_target_device "$DEVICE_SERIAL")"
@@ -7072,7 +7249,7 @@ cmd_diff() {
     {
       printf 'NAME\tPKG\tSTORE\tSTATUS\n'
       {
-        while IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR <&3
+        while IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR CURRENT_ABI <&3
         do
           # See for_each_app's comment on the same guard.
           [[ -z "$CURRENT_PKG" ]] && continue

@@ -154,7 +154,10 @@ PY
   # registered: no second setup
   : > "$BATS_TEST_TMPDIR/calls"
   ensure_fdroid_repo "$url" "$FPR" 2> /dev/null
-  ! grep -q 'repo add\|update' "$BATS_TEST_TMPDIR/calls"
+  if grep -q 'repo add\|update' "$BATS_TEST_TMPDIR/calls"
+  then
+    return 1
+  fi
 
   # a wrong pin refuses it
   FDROID_INDEX_VERIFIED=()

@@ -274,9 +274,9 @@ setup() {
   fdroid_refresh_index() { :; }
   # shellcheck disable=SC2329
   fetch_fdroid_apk() {
-    printf 'fetch %s %s %s\n' "$1" "$2" "$3" >> "$BATS_TEST_TMPDIR/refreshed"
+    printf 'fetch %s %s %s [%s]\n' "$1" "$2" "$3" "$4" >> "$BATS_TEST_TMPDIR/refreshed"
     printf 'keyboard' > "$BATS_TEST_TMPDIR/keyboard-1.apk"
-    printf '%s\n' "$BATS_TEST_TMPDIR/keyboard-1.apk"
+    printf '%s\thttps://example.org/fdroid/repo/keyboard-1.apk\n' "$BATS_TEST_TMPDIR/keyboard-1.apk"
   }
   cat > "$CONFIG" << 'EOF'
 apps:
@@ -286,6 +286,7 @@ apps:
     fdroid_repo:
       url: https://example.org/fdroid/repo/
       fingerprint: "AB:CD:EF"
+    abi: arm64-v8a
 EOF
   run cmd_lock -c "$CONFIG"
   # not a SHA-256
@@ -298,7 +299,7 @@ EOF
   [ "$(jq -r '.apps["org.example.kb"].store' "$lock")" = fdroid ]
   [ "$(jq -r '.apps["org.example.kb"].url' "$lock")" = https://example.org/fdroid/repo/keyboard-1.apk ]
   [ "$(jq -r '.apps["org.example.kb"].sha256' "$lock")" = "$(printf keyboard | sha256sum | cut -d' ' -f1)" ]
-  grep -qx "fetch org.example.kb https://example.org/fdroid/repo $(printf 'ab%.0s' {1..32})" "$BATS_TEST_TMPDIR/refreshed"
+  grep -qxF "fetch org.example.kb https://example.org/fdroid/repo $(printf 'ab%.0s' {1..32}) [arm64-v8a]" "$BATS_TEST_TMPDIR/refreshed"
 }
 
 @test "lock: izzyondroid and plain fdroid keep their repos" {
@@ -306,14 +307,17 @@ EOF
   fdroid_refresh_index() { :; }
   # shellcheck disable=SC2329
   fetch_fdroid_apk() {
-    printf 'fetch %s [%s]\n' "$1" "$2" >> "$BATS_TEST_TMPDIR/refreshed"
+    printf 'fetch %s [%s] [%s]\n' "$1" "$2" "$4" >> "$BATS_TEST_TMPDIR/refreshed"
     printf 'x' > "$BATS_TEST_TMPDIR/$1.apk"
-    printf '%s\n' "$BATS_TEST_TMPDIR/$1.apk"
+    case "$2" in
+      "") printf '%s\thttps://f-droid.org/repo/%s.apk\n' "$BATS_TEST_TMPDIR/$1.apk" "$1" ;;
+      *) printf '%s\t%s/%s.apk\n' "$BATS_TEST_TMPDIR/$1.apk" "$2" "$1" ;;
+    esac
   }
   cat > "$CONFIG" << 'EOF'
 apps:
   - {name: Izzy, pkg: a.izzy, store: izzyondroid}
-  - {name: Main, pkg: a.main, store: fdroid}
+  - {name: Main, pkg: a.main, store: fdroid, abi: x86_64}
 EOF
   run cmd_lock -c "$CONFIG"
   [ "$status" -eq 0 ]
@@ -321,5 +325,5 @@ EOF
   [ "$(jq -r '.apps["a.izzy"].url' "$lock")" = https://apt.izzysoft.de/fdroid/repo/a.izzy.apk ]
   [ "$(jq -r '.apps["a.izzy"].store' "$lock")" = izzyondroid ]
   [ "$(jq -r '.apps["a.main"].url' "$lock")" = https://f-droid.org/repo/a.main.apk ]
-  grep -qx 'fetch a.main \[\]' "$BATS_TEST_TMPDIR/refreshed"
+  grep -qxF 'fetch a.main [] [x86_64]' "$BATS_TEST_TMPDIR/refreshed"
 }

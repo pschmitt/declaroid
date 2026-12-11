@@ -147,3 +147,15 @@ setup() {
   run yq -r '.enforce' "$output"
   [ "$output" = "false" ]
 }
+
+@test "resolve_config: abi cascades from an import, the device's own abi wins" {
+  run resolve_config "$(fixture resolve_config/abi_device.yaml)"
+  [ "$status" -eq 0 ]
+  run yq -r '.abi | join(",")' "$output"
+  [ "$output" = "arm64-v8a,armeabi-v7a" ]
+
+  run resolve_config "$(fixture resolve_config/abi_own.yaml)"
+  [ "$status" -eq 0 ]
+  run yq -r '.abi' "$output"
+  [ "$output" = "x86_64" ]
+}

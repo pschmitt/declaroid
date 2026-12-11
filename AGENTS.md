@@ -329,6 +329,18 @@ install, quick start and the docs table; details go to `docs/`.
   variable: `VAR="$val" yq '...env(VAR)...'` (a command-prefix assignment)
   scopes it to just that one invocation. Variable names are prefixed
   `DECLAROID_` to avoid colliding with an unrelated already-set env var.
+- **F-Droid APKs are picked by declaroid, not by `fdroidcl download`.**
+  Without a connected device fdroidcl takes the newest build whatever its
+  `nativecode`, so `lock` on an x86 host pinned x86 builds for arm64 phones.
+  `fetch_fdroid_apk PKG URL FPR ABIS` reads the index jar(s) fdroidcl keeps
+  (`fdroid_index_jars`; the main repo is every enabled repo of the user's
+  fdroidcl config), `fdroid_pick_apk` mimics `SuggestedApk` with an ABI
+  filter, and the APK is downloaded with curl and checked against the index
+  sha256; it prints `path<TAB>url`. ABIs: the app's `abi:` (`CURRENT_ABI`),
+  else the top-level `abi:` (`CONFIG_ABI`, `set_config_abi`; cascades like
+  `store:`). An app with per-ABI builds and no ABI is an error (`NEEDABI`),
+  never a host-dependent guess. `apply` only takes this path when an ABI is
+  configured, else `fdroidcl install` asks the device.
 - **Every F-Droid-format repo other than F-Droid's own (`store: izzyondroid`,
   `store: fdroid` + `fdroid_repo:`) runs its fdroidcl calls through its own
   isolated XDG_CONFIG_HOME/XDG_CACHE_HOME, never the user's real fdroidcl

@@ -41,6 +41,7 @@ $ declaroid COMMAND [OPTIONS]
 | `-j, --jobs N` | generate-config | Resolve up to N app names in parallel (default: 6) |
 | `--full` | diff, modules | Also list device apps/modules that aren't in the config, as `extra` |
 | `--root-framework apatch\|magisk` | apply, modules, generate-config | Force which root framework to use instead of the config's `root.framework`/auto-detection |
+| `--abi ABI[,ABI...]` | download | CPU ABIs to pick an F-Droid build for (default: the connected device's; `apply`/`lock` use the config's `abi:`) |
 | `--fdroid-repo URL` | search, add, download | Search another F-Droid-format repo (implies `--store fdroid`); `add` writes it as the app's `fdroid_repo` |
 | `--fdroid-fingerprint SHA256` | search, add, download | Signing certificate fingerprint to pin the `--fdroid-repo` index to |
 | `--store gplay\|fdroid\|izzyondroid\|any` | search, add, download | Which store(s) to search (default: `any`; `izzyondroid` is opt-in, not part of `any`) |

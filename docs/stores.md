@@ -91,7 +91,9 @@ current version code from `gplay-cli info`.
 
 ### `fdroid`
 
-Uses `fdroidcl install <pkg>` against the target device (via `$ANDROID_SERIAL`,
+Uses `fdroidcl install <pkg>` against the target device (or, with an
+[`abi:`](config.md#abi----the-cpu-architecture-of-the-device) in the config,
+the APK declaroid picks for it) (via `$ANDROID_SERIAL`,
 which is how fdroidcl itself picks a device). declaroid runs `fdroidcl update`
 once per `apply` invocation if any configured app uses this store.
 fdroidcl manages its own APK cache; declaroid doesn't wrap it in its own

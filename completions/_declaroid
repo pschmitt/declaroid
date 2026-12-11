@@ -148,6 +148,7 @@ _declaroid() {
             '--store[Store(s) to search]:store:(gplay fdroid izzyondroid any)' \
             '--fdroid-repo[Search another F-Droid-format repo (implies --store fdroid)]:url' \
             '--fdroid-fingerprint[Signing certificate fingerprint to pin the --fdroid-repo index to]:sha256' \
+            '--abi[CPU ABIs to pick an F-Droid build for (default: the connected device)]:abi:(arm64-v8a armeabi-v7a x86_64 x86)' \
             '(-l --limit)'{-l,--limit}'[Max results per store]:limit' \
             '(-f --force-download)'{-f,--force-download}'[Re-download even if a cached copy exists (gplay only)]' \
             '(-k --dry-run --dryrun)'{-k,--dry-run,--dryrun}'[Print what would be downloaded instead of downloading]' \

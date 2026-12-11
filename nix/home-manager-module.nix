@@ -45,6 +45,18 @@ let
         default = [ ];
         description = "The device's `apps:` entries (any declaroid app key).";
       };
+      abi = lib.mkOption {
+        type = lib.types.nullOr (lib.types.either lib.types.str (lib.types.listOf lib.types.str));
+        default = null;
+        example = "arm64-v8a";
+        description = ''
+          The CPU ABI(s) of the device (the config's top-level `abi:`; a list
+          is an ordered preference). Picks the build of F-Droid,
+          IzzyOnDroid and `fdroid_repo` apps that come in per-ABI builds
+          when `declaroid lock` runs without the device, and the
+          architecture of Google Play downloads.
+        '';
+      };
       lockFile = lib.mkOption {
         type = lib.types.nullOr lib.types.path;
         default = null;
@@ -59,7 +71,7 @@ let
   # The YAML of a device: its settings as declaroid reads them.
   deviceConfig =
     device:
-    builtins.removeAttrs device [ "lockFile" ]
+    lib.filterAttrs (_: v: v != null) (builtins.removeAttrs device [ "lockFile" ])
     // {
       apps = map (
         app: lib.filterAttrs (_: v: v != null) (builtins.removeAttrs app [ "apk" ])

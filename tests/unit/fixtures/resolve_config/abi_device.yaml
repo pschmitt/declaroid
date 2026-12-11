@@ -1,0 +1,6 @@
+imports:
+  - abi_base.yaml
+
+apps:
+  - name: B
+    pkg: com.example.b

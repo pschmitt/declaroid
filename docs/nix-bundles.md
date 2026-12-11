@@ -11,8 +11,9 @@ write elsewhere):
   the release tag is recorded as `version`.
 - `url`: the config's `url` and `sha256` (downloaded and hashed if it has
   none).
-- `fdroid` (also with a `fdroid_repo`)/`izzyondroid`: the APK fdroidcl picks, after refreshing the
-  repo index once per run.
+- `fdroid` (also with a `fdroid_repo`)/`izzyondroid`: the APK picked for the config's `abi:`
+  (see [`abi:`](config.md#abi----the-cpu-architecture-of-the-device)), after
+  refreshing the repo index once per run.
 - `gplay`: the version code Google Play serves now (`gplaydl info`, or
   `gplay-cli info` with the [gplay-cli backend](stores.md#backends-gplaydl-and-gplay-cli)),
   the architecture (`arm64`) and the SRI NAR hash of the directory

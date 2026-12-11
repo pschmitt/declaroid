@@ -1,0 +1,7 @@
+abi:
+  - arm64-v8a
+  - armeabi-v7a
+
+apps:
+  - name: A
+    pkg: com.example.a

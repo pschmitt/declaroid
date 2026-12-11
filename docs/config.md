@@ -47,7 +47,7 @@ instead of producing two contradictory rows for the same app. An import can
 itself have its own `imports:` (resolved recursively), and a cycle is
 detected and rejected rather than hanging.
 
-`enforce:`/`grant_permissions:`/`store:`/`gplay_backend:` (default: gplay-cli when a
+`enforce:`/`grant_permissions:`/`store:`/`gplay_backend:`/`abi:` (default: gplay-cli when a
 Google account is configured, else gplaydl; see
 [Stores](stores.md#backends-gplaydl-and-gplay-cli)) cascade in differently -- as a
 scalar override, not a concatenation: the importing file's own value wins
@@ -126,7 +126,7 @@ fdroid`/`store: izzyondroid` apps, only the first one triggers `fdroidcl
 update`/the IzzyOnDroid equivalent; the rest reuse that same refresh.
 
 A meta-config *is* allowed to set `enforce:`/`grant_permissions:`/
-`store:`/`obtainium_auto_track:`/`gplay_backend:` itself -- the same five scalars
+`store:`/`obtainium_auto_track:`/`gplay_backend:`/`abi:` itself -- the same six scalars
 `imports:` already cascades (see above) -- as a fleet-wide default every
 listed config inherits unless it (or one of its own `imports:`) sets that
 key itself:
@@ -253,6 +253,42 @@ it's not given), so `store: fdroid` respects `profile:` too. `uninstall`
 doesn't pass `--user` at all -- it removes the app from wherever it's
 actually installed, on the theory that "uninstall X" should mean X is gone,
 not "gone from one specific profile, possibly still present in another."
+
+## `abi:` -- the CPU architecture of the device
+
+```yaml
+abi: arm64-v8a            # or an ordered list: [arm64-v8a, armeabi-v7a]
+apps:
+  - name: Restoid
+    pkg: io.github.hddq.restoid
+    store: fdroid
+  - name: Some x86 build
+    pkg: org.example.x
+    store: fdroid
+    abi: x86_64           # optional per-app override
+```
+
+A top-level setting, one per device config (it cascades in from `imports:`
+like `store:`, so a shared `base.yaml` can carry it). F-Droid-format repos
+publish some apps as one build per ABI, and fdroidcl without a connected
+device takes the newest build whatever its native code, so a `lock` on an
+x86 host used to pin the x86 build of an app meant for an arm64 phone.
+declaroid now reads the repo index itself and picks the build the way
+fdroidcl does for a device (the newest at or below the repo's suggested
+version code that runs on one of the ABIs, else the newest that does):
+
+- `lock` and `download` use the app's `abi:`, else the config's. An app with
+  per-ABI builds and no `abi:` is an error, not a guess; apps without native
+  code need none. `download` without `--abi ABI[,ABI...]` uses the ABIs of
+  the one connected device (`ro.product.cpu.abilist`) if there is one.
+- `apply` with an `abi:` installs the APK picked for it (through `adb
+  install`); without one it leaves the choice to fdroidcl, which asks the
+  device.
+- Google Play downloads use gplaydl's architecture for the first ABI
+  (`arm64-v8a` is `arm64`, `armeabi-v7a` is `armv7`, `x86`/`x86_64` is
+  `x86`), recorded in the lock entry's `arch`; the default stays `arm64`.
+  gplay-cli has no architecture option.
+- In the Home Manager module a device takes `abi = "arm64-v8a";`.
 
 ## `grant_permissions:` -- skip the runtime permission prompts
 
