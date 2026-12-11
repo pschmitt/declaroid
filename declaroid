@@ -5106,11 +5106,45 @@ normalize_settings() {
       else [] end) +
       (if has("battery_percentage") then
         if (.battery_percentage | type) == "boolean" then
-          [{namespace:"system", key:"status_bar_show_battery_percent", value:(if .battery_percentage then "1" else "0" end)}]
+          [{namespace:"auto", key:"battery_percentage", value:(if .battery_percentage then "1" else "0" end)}]
         else error("settings.battery_percentage must be true or false") end
       else [] end) +
       (if has("raw") then .raw | if type == "array" then . else error("settings.raw must be a list") end else [] end)
     else error("settings must be a map or list") end'
+}
+
+# LineageOS maintains a separate provider even on ROMs that hide their
+# Lineage version property. The content CLI can report provider errors with
+# exit status zero, so inspect its output and verify every write by reading.
+sync_lineage_battery_percentage() {
+  local device="$1" user="$2" value="$3" dry_run="$4" result current
+  local query="content query --user '$user' --uri content://lineagesettings/system --where \"name='status_bar_show_battery_percent'\""
+  result="$(adb -s "$device" shell "$query" </dev/null 2>&1 | tr -d '\r')" || return 1
+  case "$result" in
+    *"Could not find provider: lineagesettings"*) return 2 ;;
+    "No result found."*) current="" ;;
+    *"name=status_bar_show_battery_percent, value="*) current="${result##*value=}" ;;
+    *) log_error "Cannot query LineageOS battery percentage"; return 1 ;;
+  esac
+  [[ "$current" == "$value" ]] && return 0
+  if [[ -n "$dry_run" ]]
+  then
+    log_step "Would update LineageOS battery percentage"
+    return 0
+  fi
+  result="$(adb -s "$device" shell "content insert --user '$user' --uri content://lineagesettings/system --bind name:s:status_bar_show_battery_percent --bind value:s:'$value'" </dev/null 2>&1)" || return 1
+  if [[ -n "$result" ]]
+  then
+    log_error "Cannot write LineageOS battery percentage"
+    return 1
+  fi
+  result="$(adb -s "$device" shell "$query" </dev/null 2>&1 | tr -d '\r')" || return 1
+  if [[ "$result" != *"name=status_bar_show_battery_percent, value=$value" ]]
+  then
+    log_error "LineageOS battery percentage did not retain the requested value"
+    return 1
+  fi
+  log_ok "Updated LineageOS battery percentage"
 }
 
 # Converge Android SettingsProvider values for the active Android user.
@@ -5123,7 +5157,7 @@ sync_settings() {
     type == "array" and all(.[ ];
       type == "object" and
       ((.namespace | IN("system", "secure", "global")) or
-        (.namespace == "auto" and .key == "hostname")) and
+        (.namespace == "auto" and (.key == "hostname" or .key == "battery_percentage"))) and
       (.key | type == "string" and test("^[A-Za-z0-9_.-]+$")) and
       (.value | (type == "string" or type == "number" or type == "boolean") and
         (tostring | explode | all(.[]; . >= 32 and . != 127))) and
@@ -5137,6 +5171,27 @@ sync_settings() {
   while IFS="$ROW_SEP" read -r namespace key value root <&3
   do
     [[ -z "$namespace$key$value$root" ]] && continue
+    if [[ "$namespace" == auto && "$key" == battery_percentage ]]
+    then
+      if [[ ! "$value" =~ ^[01]$ || "$root" != false ]]
+      then
+        log_error "Invalid battery percentage setting"
+        rc=1
+        continue
+      fi
+      local battery_rc=0
+      sync_lineage_battery_percentage "$device" "$user" "$value" "$dry_run" || battery_rc=$?
+      if [[ "$battery_rc" == 0 ]]
+      then
+        continue
+      elif [[ "$battery_rc" != 2 ]]
+      then
+        rc=1
+        continue
+      fi
+      namespace=system
+      key=status_bar_show_battery_percent
+    fi
     if [[ "$namespace" == auto && "$key" == hostname ]]
     then
       # Modern Android uses the device name for DHCP only when its network

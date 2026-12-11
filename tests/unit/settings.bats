@@ -150,12 +150,52 @@ YAML
   printf 'settings:\n  battery_percentage: true\n' > "$config"
   run normalize_settings "$config"
   [ "$status" -eq 0 ]
-  [ "$(jq -r '.[0] | [.namespace, .key, .value] | join(" ")' <<< "$output")" = 'system status_bar_show_battery_percent 1' ]
+  [ "$(jq -r '.[0] | [.namespace, .key, .value] | join(" ")' <<< "$output")" = 'auto battery_percentage 1' ]
   printf 'settings:\n  battery_percentage: false\n' > "$config"
   run normalize_settings "$config"
   [ "$status" -eq 0 ]
   [ "$(jq -r '.[0].value' <<< "$output")" = 0 ]
   printf 'settings:\n  battery_percentage: inside\n' > "$config"
   run normalize_settings "$config"
+  [ "$status" -ne 0 ]
+}
+
+@test "battery shorthand uses Lineage provider when available" {
+  printf 'settings:\n  battery_percentage: true\n' > "$config"
+  # Called indirectly by sync_settings.
+  # shellcheck disable=SC2329
+  adb() {
+    case "$*" in
+      *'content query'*) printf 'Row: 0 _id=1, name=status_bar_show_battery_percent, value=0\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  run sync_settings "$config" device 0 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Would update LineageOS battery percentage'* ]]
+}
+
+@test "battery shorthand falls back when Lineage provider is absent" {
+  printf 'settings:\n  battery_percentage: true\n' > "$config"
+  # Called indirectly by sync_settings.
+  # shellcheck disable=SC2329
+  adb() {
+    case "$*" in
+      *'content query'*) printf 'Error: Could not find provider: lineagesettings\n' ;;
+      *'settings --user'*' get '*) printf '0\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  run sync_settings "$config" device 0 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Would update Android setting system.status_bar_show_battery_percent'* ]]
+}
+
+@test "battery shorthand rejects unexpected provider failures" {
+  printf 'settings:\n  battery_percentage: true\n' > "$config"
+  # Called indirectly by sync_settings.
+  # shellcheck disable=SC2329
+  adb() { printf 'Permission denied\n'; }
+  run sync_settings "$config" device 0 ""
   [ "$status" -ne 0 ]
 }

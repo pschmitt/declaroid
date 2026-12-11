@@ -13,9 +13,10 @@ settings:
   battery_percentage: true
 ```
 
-`battery_percentage` enables the system's battery percentage display. Its
-placement is controlled by Android and the device manufacturer: some versions
-show it inside the icon, while others display it alongside the icon.
+`battery_percentage` enables the system's battery percentage display. It uses
+the LineageOS settings provider when available, selecting the inside-icon
+style; otherwise it uses Android's standard setting. Other Android versions
+and manufacturers control the placement and may display it beside the icon.
 
 For other SettingsProvider values, use `raw:`:
 
