@@ -160,6 +160,7 @@ PY
   fi
 
   # a wrong pin refuses it
+  # shellcheck disable=SC2034 # read by ensure_fdroid_repo
   FDROID_INDEX_VERIFIED=()
   run ensure_fdroid_repo "$url" "$(printf '0%.0s' {1..64})"
   [ "$status" -eq 1 ]

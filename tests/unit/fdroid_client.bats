@@ -56,7 +56,7 @@ write_config() {
   local xml rows
   xml=$'<?xml version=\'1.0\' encoding=\'utf-8\' standalone=\'yes\' ?>\n<map>\n    <boolean name="expert" value="false" />\n    <string name="appAutoUpdates">OnlyWifi</string>\n    <long name="keepCacheFor" value="86400000" />\n</map>'
   rows="appAutoUpdates${ROW_SEP}string${ROW_SEP}Always"$'\n'"keepCacheFor${ROW_SEP}int${ROW_SEP}1"$'\n'"useTor${ROW_SEP}boolean${ROW_SEP}true"
-  run bash -c 'source "$1"; printf "%s\n" "$2" | DECLAROID_PREF_ROWS="$3" prefs_xml_apply' _ "$BATS_TEST_DIRNAME/../../declaroid" "$xml" "$rows"
+  run bash -c 'source "$1"; printf "%s\n" "$2" | DECLAROID_PREF_ROWS="$3" prefs_xml_apply' _ "${DECLAROID_SCRIPT:-$BATS_TEST_DIRNAME/../../declaroid}" "$xml" "$rows"
   [ "$status" -eq 0 ]
   [ "${lines[2]}" = '    <boolean name="expert" value="false" />' ]
   [ "${lines[3]}" = '    <string name="appAutoUpdates">Always</string>' ]
@@ -66,7 +66,7 @@ write_config() {
 }
 
 @test "prefs_xml_apply: an empty <map /> gets the new keys" {
-  run bash -c 'source "$1"; printf "%s\n" "<map />" | DECLAROID_PREF_ROWS="$2" prefs_xml_apply' _ "$BATS_TEST_DIRNAME/../../declaroid" "name${ROW_SEP}string${ROW_SEP}a<b&\"c\""
+  run bash -c 'source "$1"; printf "%s\n" "<map />" | DECLAROID_PREF_ROWS="$2" prefs_xml_apply' _ "${DECLAROID_SCRIPT:-$BATS_TEST_DIRNAME/../../declaroid}" "name${ROW_SEP}string${ROW_SEP}a<b&\"c\""
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = '<map>' ]
   [ "${lines[1]}" = '    <string name="name">a&lt;b&amp;&quot;c&quot;</string>' ]
@@ -75,7 +75,7 @@ write_config() {
 
 @test "prefs_xml_apply: a multi-line string value is replaced whole" {
   local xml=$'<map>\n    <string name="motd">line one\nline two</string>\n</map>'
-  run bash -c 'source "$1"; printf "%s\n" "$2" | DECLAROID_PREF_ROWS="$3" prefs_xml_apply' _ "$BATS_TEST_DIRNAME/../../declaroid" "$xml" "motd${ROW_SEP}string${ROW_SEP}hi"
+  run bash -c 'source "$1"; printf "%s\n" "$2" | DECLAROID_PREF_ROWS="$3" prefs_xml_apply' _ "${DECLAROID_SCRIPT:-$BATS_TEST_DIRNAME/../../declaroid}" "$xml" "motd${ROW_SEP}string${ROW_SEP}hi"
   [ "$status" -eq 0 ]
   [ "${#lines[@]}" -eq 3 ]
   [ "${lines[1]}" = '    <string name="motd">hi</string>' ]

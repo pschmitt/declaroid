@@ -43,7 +43,8 @@ setup() {
 
   CONFIG="$BATS_TEST_TMPDIR/devices/phone.yaml"
   mkdir -p "$(dirname "$CONFIG")"
-  cp "$(fixture lock.yaml)" "$CONFIG"
+  # fixtures are read-only in the Nix sandbox; tests overwrite this copy
+  cat "$(fixture lock.yaml)" > "$CONFIG"
 }
 
 @test "lock_file_for: the config's path with .lock.json" {
