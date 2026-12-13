@@ -116,6 +116,10 @@ imports:
 # no store:/enforce:/grant_permissions: of its own -- inherits all three
 ```
 
+`fdroid:` (see [F-Droid auto-updates](fdroid.md)) is merged key by key
+instead: imports first, in listed order, then the file's own, so a device
+can override a single key of a shared `fdroid:`.
+
 Every other top-level key (`device:`, `adb:`, `root:`, `profile:`) only
 ever comes from the file you actually pointed `--config`/`-c` at -- a
 shared fragment is just a library of apps/modules/obtainium repos (plus,

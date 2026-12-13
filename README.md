@@ -37,6 +37,10 @@ is not declared.
   authorization timeout. See [Configuration](docs/config.md#android-settings).
 - **Obtainium tracking**: registers GitHub apps in Obtainium so they keep
   updating. See [Obtainium](docs/obtainium.md).
+- **F-Droid auto-updates**: F-Droid becomes the installer of record of the
+  apps declaroid installs from F-Droid-format repos, so it updates them on
+  its own; on a rooted device it also becomes a privileged system app. See
+  [F-Droid auto-updates](docs/fdroid.md).
 - **Nix bundles**: `declaroid lock` pins APKs to a URL and sha256 (Play
   apps to a version code and NAR hash); the flake's `lib.mkBundle` builds
   them with `fetchurl`, and `requireFile` for Play apps, which
@@ -91,6 +95,7 @@ declaroid apply                   # show the plan, confirm, install
 | [Stores](docs/stores.md) | Google Play, F-Droid, IzzyOnDroid, GitHub, URL, local files, caching |
 | [Root modules and Xposed](docs/root-modules.md) | APatch/Magisk modules, Vector/LSPosed modules and scope |
 | [Obtainium](docs/obtainium.md) | Tracking GitHub apps in Obtainium |
+| [F-Droid auto-updates](docs/fdroid.md) | Installer of record, privileged system app, F-Droid settings and repos |
 | [Nix bundles](docs/nix-bundles.md) | `declaroid lock`, `lib.mkBundle`, `apply --bundle` |
 | [Search, add and download](docs/search.md) | Finding package ids, adding apps, saving APKs |
 | [Development](docs/development.md) | Dev shell, tests, CI |

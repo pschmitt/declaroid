@@ -1689,28 +1689,679 @@ install_gplay() {
   install_splits "$(play_installer)" "$cache_dir"
 }
 
+# --- F-Droid client integration (fdroid:) -----------------------------------
+#
+# The F-Droid client only updates an app without asking (Android 12+, its
+# own unattended-update worker) when it is that app's installer of record.
+# Everything declaroid installs goes through adb, so without this the
+# installer is null and F-Droid can only offer updates, never apply them.
+# See docs/fdroid.md for the user-facing side.
+
+FDROID_CLIENT_DEFAULT=org.fdroid.fdroid
+FDROID_PRIV_MODULE_ID=declaroid_fdroid_privileged
+FDROID_PRIV_MODULE_NAME="F-Droid as a privileged system app (declaroid)"
+
+# The F-Droid client package the config names (fdroid.client), else the
+# official one. Returns 1 for a value that is not a package id: it ends up
+# in remote shell commands and file paths.
+fdroid_client() {
+  local config="$1" client
+  client="$(yq -r '.fdroid.client // ""' "$config")"
+  [[ -n "$client" ]] || client="$FDROID_CLIENT_DEFAULT"
+  if [[ ! "$client" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$ ]]
+  then
+    log_error "fdroid.client is not a package id: '$client'"
+    return 1
+  fi
+  printf '%s\n' "$client"
+}
+
+# The client whose installer attribution F-Droid-format apps should get,
+# or nothing when fdroid.installer is false.
+fdroid_installer_client() {
+  local config="$1"
+  [[ "$(yq -r '.fdroid.installer == false' "$config")" == true ]] && return 0
+  fdroid_client "$config"
+}
+
+is_fdroid_format_store() {
+  [[ "$1" == fdroid || "$1" == izzyondroid ]]
+}
+
+# Sets FDROID_INSTALLER to FDROID_CLIENT_PKG once that client is installed
+# on DEVICE_SERIAL (both set per device by cmd_apply). Sets a variable
+# instead of printing, so the positive result survives: callers run in the
+# current shell, not in a $(...). A negative result is checked again on
+# the next call, because the client itself may be installed earlier in the
+# same run.
+resolve_fdroid_installer() {
+  [[ -n "${FDROID_INSTALLER:-}" || -z "${FDROID_CLIENT_PKG:-}" ]] && return 0
+  if is_installed "$DEVICE_SERIAL" "$FDROID_CLIENT_PKG"
+  then
+    FDROID_INSTALLER="$FDROID_CLIENT_PKG"
+  fi
+  return 0
+}
+
+# The installer of record of $2 on $1 as `pm list packages -i` reports it
+# ("null" when there is none), or nothing if the package isn't there.
+installer_of() {
+  local device="$1" pkg="$2"
+  adb -s "$device" shell "pm list packages -i '$(shell_escape_single_quoted "$pkg")'" </dev/null 2>/dev/null \
+    | tr -d '\r' \
+    | awk -v p="package:$pkg" '$1 == p { sub(/^installer=/, "", $2); print $2; exit }'
+}
+
+# Hands the already-installed CURRENT_PKG over to the F-Droid client
+# (FDROID_INSTALLER) when nothing claims it yet: installer null, or the
+# adb shell itself. An app another store installed (Play, Obtainium, ...)
+# is left alone: its APK is usually signed by someone else, so F-Droid
+# could not update it anyway.
+#
+# `pm set-installer` cannot do this: the adb shell gets "Caller does not
+# have same cert as new installer package", and root gets "Unknown calling
+# UID: 0" (Android 16), both tested on real devices. So this reinstalls the
+# APK(s) already on the device with `-r -i <client>`: same version, same
+# signature, the app's data kept.
+claim_fdroid_installer() {
+  local current
+  current="$(installer_of "$DEVICE_SERIAL" "$CURRENT_PKG")"
+  case "$current" in
+    "$FDROID_INSTALLER")
+      return 0
+      ;;
+    null | com.android.shell)
+      ;;
+    "")
+      [[ -n "$VERBOSE" ]] && log_warn "Could not read the installer of $CURRENT_PKG"
+      return 0
+      ;;
+    *)
+      [[ -n "$VERBOSE" ]] && log_skip "$CURRENT_NAME ($CURRENT_PKG) is updated by $current, leaving it there"
+      return 0
+      ;;
+  esac
+
+  if [[ -n "$DRY_RUN" ]]
+  then
+    printf '  would make %s the installer of %s (reinstall in place)\n' "$FDROID_INSTALLER" "$CURRENT_PKG"
+    return 0
+  fi
+
+  log_step "Making $FDROID_INSTALLER the installer of $CURRENT_NAME ($CURRENT_PKG)"
+  local tmp remote rc=0
+  local -a remotes files=()
+  mapfile -t remotes < <(adb -s "$DEVICE_SERIAL" shell "pm path '$(shell_escape_single_quoted "$CURRENT_PKG")'" </dev/null 2>/dev/null | tr -d '\r' | sed -n 's/^package://p')
+  if [[ ${#remotes[@]} -eq 0 ]]
+  then
+    log_error "Could not find the APK(s) of $CURRENT_PKG on $DEVICE_SERIAL"
+    return 1
+  fi
+
+  tmp="$(mktemp -d)"
+  for remote in "${remotes[@]}"
+  do
+    if ! adb -s "$DEVICE_SERIAL" pull "$remote" "$tmp/$(basename "$remote")" </dev/null >/dev/null 2>&1
+    then
+      log_error "Failed to pull $remote from $DEVICE_SERIAL"
+      rc=1
+      break
+    fi
+    files+=("$tmp/$(basename "$remote")")
+  done
+
+  if [[ $rc -eq 0 ]]
+  then
+    # Never grant permissions here: this only changes the attribution.
+    GRANT_PERMISSIONS="" install_apk_files "$FDROID_INSTALLER" "${files[@]}" >&2 || rc=1
+  fi
+  rm -rf "$tmp"
+  [[ $rc -eq 0 ]] || return 1
+
+  current="$(installer_of "$DEVICE_SERIAL" "$CURRENT_PKG")"
+  if [[ "$current" != "$FDROID_INSTALLER" ]]
+  then
+    log_warn "$CURRENT_PKG still has installer=$current after the reinstall"
+    return 0
+  fi
+  log_ok "$CURRENT_NAME ($CURRENT_PKG) is now updated by $FDROID_INSTALLER"
+}
+
+# fdroid.privileged: true, false or auto (the default, also for any other
+# value): auto means "on whenever the device has root and the client".
+fdroid_privileged_mode() {
+  local config="$1" mode
+  mode="$(yq -r '.fdroid.privileged | tostring' "$config")"
+  case "$mode" in
+    true | false)
+      printf '%s\n' "$mode"
+      ;;
+    *)
+      printf 'auto\n'
+      ;;
+  esac
+}
+
+# Permissions the APK $1 requests, one per line: the platform ones only
+# (android.permission.*), which are the only ones a privapp-permissions
+# file covers.
+apk_requested_platform_permissions() {
+  aapt2 dump permissions "$1" 2>/dev/null \
+    | sed -n -E "s/^uses-permission(-sdk-23)?: name='([^']+)'.*/\\2/p" \
+    | grep '^android\.permission\.' \
+    | sort -u
+}
+
+# The newest build of the F-Droid client $1 in F-Droid's own index that is
+# older than the installed APK whose sha256 is $2 and signed by the same
+# key. Prints "apk url<TAB>sha256<TAB>version code<TAB>version name", or
+# nothing (the installed APK isn't an f-droid.org build, or there is no
+# older build). The installed APK must match an index entry byte for byte:
+# that, not a signature check, is what proves the older build carries the
+# same signature.
+fdroid_older_client_build() {
+  local client="$1" installed_sha256="$2" jar
+  local -a jars
+  mapfile -t jars < <(fdroid_index_jars "")
+  for jar in "${jars[@]}"
+  do
+    [[ -f "$jar" ]] || continue
+    unzip -p "$jar" index-v1.json 2>/dev/null | jq -r --arg p "$client" --arg h "$installed_sha256" '
+      .repo.address as $r
+      | (.packages[$p] // []) as $all
+      | ($all | map(select(.hash == $h)) | first) as $mine
+      | if $mine == null then empty else
+          $all
+          | map(select(.signer == $mine.signer and (.versionCode | tonumber) < ($mine.versionCode | tonumber) and ((.hashType // "sha256") == "sha256")))
+          | sort_by(-(.versionCode | tonumber))
+          | (first // empty)
+          | [($r | rtrimstr("/")) + "/" + .apkName, .hash, (.versionCode | tostring), .versionName]
+          | join("\t")
+        end'
+  done | head -n 1
+}
+
+# Builds the systemless module that makes the F-Droid client $2 a
+# privileged system app on $1 and prints the zip's path (cached per build).
+#
+# F-Droid 2.x dropped the old Privileged Extension. Its installer uses
+# INSTALL_PACKAGES instead, when the system grants it -- which it only does
+# for a privileged system app (/system/priv-app) the privapp-permissions
+# allowlist names. The client requests INSTALL_PACKAGES from 2.1 on (2.0.x
+# does not); an updated system app keeps its allowlisted privileged
+# permissions, so the module pays off as soon as the client updates.
+#
+# The system copy is deliberately an OLDER official build than the one
+# installed, so the installed /data copy is simply its update, the way a
+# ROM's preinstalled F-Droid gets updated. With the same version code
+# Android first switches the app over to the system copy, then logs
+# "Expecting better updated system app; removing system app" and switches
+# back: it ended up working on a test device, data kept, but that is not a
+# path to rely on.
+#
+# Only INSTALL_PACKAGES is allowed; every other platform permission the
+# APK requests is denied explicitly. A privileged permission with neither
+# entry stops the device from booting on a ROM that enforces the allowlist
+# (ro.control_privapp_permissions=enforce), and denying keeps F-Droid from
+# getting privileges it only requests for ROM builds (WRITE_SETTINGS, ...).
+build_fdroid_privileged_module() {
+  local device="$1" client="$2"
+  local -a remotes
+  mapfile -t remotes < <(adb -s "$device" shell "pm path '$client'" </dev/null 2>/dev/null | tr -d '\r' | sed -n 's/^package://p')
+  if [[ ${#remotes[@]} -ne 1 ]]
+  then
+    log_error "Expected one APK for $client on $device, found ${#remotes[@]}"
+    return 1
+  fi
+
+  check_deps aapt2 python3 jq unzip
+  local stage installed_apk installed_sha256
+  stage="$(mktemp -d)"
+  installed_apk="$stage/installed.apk"
+  if ! adb -s "$device" pull "${remotes[0]}" "$installed_apk" </dev/null >/dev/null 2>&1
+  then
+    log_error "Failed to pull the $client APK from $device"
+    rm -rf "$stage"
+    return 1
+  fi
+  installed_sha256="$(sha256sum "$installed_apk" | cut -d' ' -f1)"
+  if ! apk_requested_platform_permissions "$installed_apk" | grep -qx 'android.permission.INSTALL_PACKAGES'
+  then
+    log_warn "The $client installed on $device does not request INSTALL_PACKAGES yet (F-Droid 2.1+ does); the module takes effect once it updates"
+  fi
+
+  local FDROID_REPO_URL="" FDROID_REPO_FPR=""
+  if ! fdroid_refresh_index
+  then
+    rm -rf "$stage"
+    return 1
+  fi
+
+  local build url sha256 version_code version_name
+  build="$(fdroid_older_client_build "$client" "$installed_sha256")"
+  if [[ -z "$build" ]]
+  then
+    log_error "No older build of $client signed like the one on $device in F-Droid's index -- only an f-droid.org build that isn't the oldest one listed can be made a system app safely"
+    rm -rf "$stage"
+    return 1
+  fi
+  IFS=$'\t' read -r url sha256 version_code version_name <<< "$build"
+
+  local dir zip
+  dir="$CACHE_ROOT/fdroid-privileged/$client-$version_code"
+  zip="$dir/$FDROID_PRIV_MODULE_ID.zip"
+  if [[ -f "$zip" && -z "${FORCE_DOWNLOAD:-}" ]]
+  then
+    rm -rf "$stage"
+    printf '%s\n' "$zip"
+    return 0
+  fi
+
+  local system_apk downloaded perm
+  if ! downloaded="$(fdroid_download_apk "$client" "$url" "$sha256")"
+  then
+    rm -rf "$stage"
+    return 1
+  fi
+  system_apk="$stage/module/system/priv-app/$client/$client.apk"
+  mkdir -p "$(dirname "$system_apk")" "$stage/module/system/etc/permissions" "$stage/module/META-INF/com/google/android"
+  cp "$downloaded" "$system_apk"
+  chmod 644 "$system_apk"
+
+  {
+    printf '<?xml version="1.0" encoding="utf-8"?>\n'
+    printf '<!-- Generated by declaroid -->\n'
+    printf '<permissions>\n'
+    printf '    <privapp-permissions package="%s">\n' "$client"
+    printf '        <permission name="android.permission.INSTALL_PACKAGES" />\n'
+    while IFS= read -r perm
+    do
+      [[ "$perm" == android.permission.INSTALL_PACKAGES ]] && continue
+      printf '        <deny-permission name="%s" />\n' "$perm"
+    done < <(apk_requested_platform_permissions "$system_apk")
+    printf '    </privapp-permissions>\n'
+    printf '</permissions>\n'
+  } > "$stage/module/system/etc/permissions/privapp-permissions-$client.xml"
+
+  {
+    printf 'id=%s\n' "$FDROID_PRIV_MODULE_ID"
+    printf 'name=%s\n' "$FDROID_PRIV_MODULE_NAME"
+    printf 'version=%s\n' "$version_name"
+    printf 'versionCode=%s\n' "$version_code"
+    printf 'author=declaroid\n'
+    printf 'description=Installs %s %s as a privileged system app; the installed %s updates on top of it and can then install and update apps without asking.\n' "$client" "$version_name" "$client"
+  } > "$stage/module/module.prop"
+
+  # Magisk's standard module installer stub; APatch ignores it. Written
+  # for the device's shell, so nothing expands here.
+  # shellcheck disable=SC2016
+  {
+    printf '#!/sbin/sh\n'
+    printf 'umask 022\n'
+    printf 'OUTFD=$2\n'
+    printf 'ZIPFILE=$3\n'
+    printf 'ui_print() { echo "$1"; }\n'
+    printf 'mount /data 2>/dev/null\n'
+    printf '[ -f /data/adb/magisk/util_functions.sh ] || { ui_print "Magisk v20.4+ required"; exit 1; }\n'
+    printf '. /data/adb/magisk/util_functions.sh\n'
+    printf 'install_module\n'
+    printf 'exit 0\n'
+  } > "$stage/module/META-INF/com/google/android/update-binary"
+  printf '#MAGISK\n' > "$stage/module/META-INF/com/google/android/updater-script"
+
+  mkdir -p "$dir"
+  if ! (cd "$stage/module" && python3 -I -m zipfile -c "$zip.tmp" module.prop system META-INF)
+  then
+    log_error "Failed to build the F-Droid privileged module"
+    rm -rf "$stage" "$zip.tmp"
+    return 1
+  fi
+  mv "$zip.tmp" "$zip"
+  rm -rf "$stage"
+  printf '%s\n' "$zip"
+}
+
+# Adds the F-Droid privileged module to $1's modules: when
+# fdroid.privileged asks for it, so the usual module plan, install,
+# reboot reminder and --enforce handling take it from there; with
+# fdroid.privileged: false it is added as `state.installed: false`, which
+# removes a module an earlier run installed. auto (the default) adds it on
+# a device with root and the client installed. Prints the config path to
+# use from here on: $1 itself when nothing changed, else a new temp file
+# (the caller removes $1 if it was a temp file of its own).
+fdroid_inject_privileged_module() {
+  local config="$1" device="$2" cli_framework="$3"
+  local mode client installed=true zip=""
+
+  # An explicit modules: entry with this id wins.
+  if [[ "$(DECLAROID_ID="$FDROID_PRIV_MODULE_ID" yq -r '[(.modules // [])[] | select(.id == strenv(DECLAROID_ID))] | length > 0' "$config")" == true ]]
+  then
+    printf '%s\n' "$config"
+    return 0
+  fi
+
+  mode="$(fdroid_privileged_mode "$config")"
+  client="$(fdroid_client "$config")" || return 1
+
+  if [[ "$mode" != false ]] && ! is_installed "$device" "$client"
+  then
+    [[ "$mode" == true ]] && log_warn "fdroid.privileged: $client is not installed on $device yet, skipped"
+    printf '%s\n' "$config"
+    return 0
+  fi
+
+  if ! resolve_root_framework "$config" "$cli_framework" "$device" >/dev/null
+  then
+    [[ "$mode" == true ]] && log_warn "fdroid.privileged needs root, which $device does not have"
+    printf '%s\n' "$config"
+    return 0
+  fi
+
+  if [[ "$mode" == false ]]
+  then
+    installed=false
+  elif ! is_module_installed "$device" "$FDROID_PRIV_MODULE_ID"
+  then
+    if [[ -n "${DRY_RUN:-}" ]]
+    then
+      zip="(an older f-droid.org build of $client)"
+    elif ! zip="$(build_fdroid_privileged_module "$device" "$client")"
+    then
+      [[ "$mode" == true ]] && return 1
+      log_warn "Not making $client a privileged system app on $device"
+      printf '%s\n' "$config"
+      return 0
+    fi
+  fi
+
+  local out
+  out="$(mktemp --suffix=.yaml)"
+  cp "$config" "$out"
+  DECLAROID_ID="$FDROID_PRIV_MODULE_ID" \
+    DECLAROID_NAME="$FDROID_PRIV_MODULE_NAME" \
+    DECLAROID_PATH="$zip" \
+    DECLAROID_INSTALLED="$installed" \
+    yq -i '.modules = (.modules // []) + [{"id": strenv(DECLAROID_ID), "name": strenv(DECLAROID_NAME), "source": "local", "path": strenv(DECLAROID_PATH), "state": {"installed": (strenv(DECLAROID_INSTALLED) == "true")}}]' "$out"
+  printf '%s\n' "$out"
+}
+
+# True when user $2's credential-encrypted storage on $1 is unlocked: after
+# a reboot, until the screen is unlocked once, an app's /data/user/<id>
+# files are not readable even as root (their names are encrypted).
+ce_storage_unlocked() {
+  [[ "$(adb -s "$1" shell getprop "sys.user.${2:-0}.ce_available" </dev/null 2>/dev/null | tr -d '\r')" == true ]]
+}
+
+# fdroid.settings as rows of key, type and value ($ROW_SEP-joined), the
+# type being the SharedPreferences element a new key gets: boolean, int,
+# float or string.
+fdroid_settings_rows() {
+  local config="$1"
+  # shellcheck disable=SC2016
+  yq -r '(.fdroid.settings // {}) | to_entries[] | [.key, (.value | tag | sub("!!bool", "boolean") | sub("!!int", "int") | sub("!!float", "float") | sub("^!!.*", "string")), (.value | tostring)] | join("'"$ROW_SEP"'")' "$config"
+}
+
+# Rewrites an Android SharedPreferences XML file read from stdin with the
+# rows in $DECLAROID_PREF_ROWS (fdroid_settings_rows' format, one per
+# line) and prints the result. An existing entry keeps its own element
+# type (an existing long stays a long); a new key is added before </map>
+# with the row's type. Values and names are XML-escaped.
+prefs_xml_apply() {
+  awk -v sep="$ROW_SEP" '
+    function esc(s) {
+      gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s); gsub(/>/, "\\&gt;", s); gsub(/"/, "\\&quot;", s)
+      return s
+    }
+    function render(k, t, v) {
+      if (t == "string") return "    <string name=\"" esc(k) "\">" esc(v) "</string>"
+      return "    <" t " name=\"" esc(k) "\" value=\"" esc(v) "\" />"
+    }
+    function print_missing(   i, k) {
+      for (i = 1; i <= nk; i++) {
+        k = keys[i]
+        if (!(k in done)) { print render(k, type[k], val[k]); done[k] = 1 }
+      }
+    }
+    BEGIN {
+      n = split(ENVIRON["DECLAROID_PREF_ROWS"], lines, "\n")
+      for (i = 1; i <= n; i++) {
+        if (lines[i] == "") continue
+        split(lines[i], f, sep)
+        if (!(f[1] in type)) keys[++nk] = f[1]
+        type[f[1]] = f[2]; val[f[1]] = f[3]
+      }
+    }
+    skipping {
+      if ($0 ~ /<\/string>/) skipping = 0
+      next
+    }
+    /^[ \t]*<(boolean|int|long|float|string) name="[^"]*"/ {
+      line = $0
+      sub(/^[ \t]*</, "", line)
+      t = line; sub(/ .*/, "", t)
+      nm = line; sub(/^[^"]*"/, "", nm); sub(/".*/, "", nm)
+      gsub(/&quot;/, "\"", nm); gsub(/&lt;/, "<", nm); gsub(/&gt;/, ">", nm); gsub(/&amp;/, "\\&", nm)
+      if (nm in type && !(nm in done)) {
+        print render(nm, t, val[nm])
+        done[nm] = 1
+        if (t == "string" && $0 !~ /<\/string>/ && $0 !~ /\/>[ \t]*$/) skipping = 1
+        next
+      }
+    }
+    /^[ \t]*<map[ \t]*\/>[ \t]*$/ {
+      print "<map>"; print_missing(); print "</map>"
+      next
+    }
+    /^[ \t]*<\/map>/ { print_missing() }
+    { print }
+  '
+}
+
+# The repos F-Droid-format apps of $1 come from, other than F-Droid's own
+# main repo, one per line: url, fingerprint ($ROW_SEP-joined; the
+# fingerprint may be empty).
+fdroid_client_repo_rows() {
+  local config="$1" row store url fpr
+  local -A seen=()
+  while IFS="$ROW_SEP" read -r store url fpr
+  do
+    [[ -n "$store" ]] || continue
+    fdroid_resolve_repo "$store" "$url" "$fpr" 2>/dev/null || continue
+    [[ -n "$FDROID_REPO_URL" && -z "${seen[$FDROID_REPO_URL]:-}" ]] || continue
+    seen[$FDROID_REPO_URL]=1
+    printf '%s%s%s\n' "$FDROID_REPO_URL" "$ROW_SEP" "$FDROID_REPO_FPR"
+  done < <(config_fdroid_repos "$config")
+}
+
+# The fdroidrepos:// link that asks the F-Droid client to add repo $1 (with
+# the signing certificate fingerprint $2, if any).
+fdroid_repo_link() {
+  local url="$1" fpr="$2" link
+  link="fdroidrepos://${url#*://}"
+  [[ -n "$fpr" ]] && link+="?fingerprint=$fpr"
+  printf '%s\n' "$link"
+}
+
+# Writes fdroid.settings into the client's SharedPreferences on $2. Needs
+# root: the file is app-private. The client is stopped first, so it can't
+# write its own in-memory copy back over the change, and starts with the
+# new values next time.
+sync_fdroid_settings() {
+  local config="$1" device="$2" client="$3" has_root="$4"
+  local rows
+  rows="$(fdroid_settings_rows "$config")"
+  [[ -n "$rows" ]] || return 0
+
+  if [[ -z "$has_root" ]]
+  then
+    log_warn "fdroid.settings needs root, which $device does not have -- skipped"
+    return 0
+  fi
+
+  if ! ce_storage_unlocked "$device" "${TARGET_USER:-0}"
+  then
+    log_warn "$device is locked since it booted -- unlock it once to apply fdroid.settings"
+    return 0
+  fi
+
+  local file file_esc current new
+  file="/data/user/${TARGET_USER:-0}/$client/shared_prefs/${client}_preferences.xml"
+  file_esc="$(shell_escape_single_quoted "$file")"
+  if [[ "$(run_root_shell "$device" "[ -f '$file_esc' ] && echo yes")" != yes ]]
+  then
+    log_warn "$client has no settings file on $device yet -- open it once, then apply again"
+    return 0
+  fi
+
+  current="$(run_root_shell "$device" "cat '$file_esc'")"
+  new="$(printf '%s\n' "$current" | DECLAROID_PREF_ROWS="$rows" prefs_xml_apply)"
+  if [[ "$new" == "$current" ]]
+  then
+    [[ -n "$VERBOSE" ]] && log_skip "$client settings already match"
+    return 0
+  fi
+
+  if [[ -n "$DRY_RUN" ]]
+  then
+    printf '  would update %s settings: %s\n' "$client" "$(cut -d"$ROW_SEP" -f1 <<< "$rows" | paste -sd, -)"
+    return 0
+  fi
+
+  local tmp remote_tmp='/data/local/tmp/declaroid-fdroid-prefs.xml'
+  tmp="$(mktemp)"
+  printf '%s\n' "$new" > "$tmp"
+  if ! adb -s "$device" push "$tmp" "$remote_tmp" </dev/null >/dev/null 2>&1
+  then
+    rm -f "$tmp"
+    log_error "Failed to push $client settings to $device"
+    return 1
+  fi
+  rm -f "$tmp"
+
+  # `cat >` keeps the file's owner, mode and SELinux label.
+  local client_esc
+  client_esc="$(shell_escape_single_quoted "$client")"
+  if [[ "$(run_root_shell "$device" "am force-stop '$client_esc' && cat '$remote_tmp' > '$file_esc' && echo ok; rm -f '$remote_tmp'")" != ok ]]
+  then
+    log_error "Failed to write $client settings on $device"
+    return 1
+  fi
+  log_ok "$client settings updated on $device"
+}
+
+# Asks the client on $2 to add every repo the config's F-Droid-format apps
+# come from that it doesn't have yet, so it can update those apps too.
+# Android offers no silent way: the fdroidrepos:// link opens F-Droid's
+# "add repository" screen, which needs one tap. With root the client's
+# database shows which repos it already has; without root a link is only
+# opened once per device and repo (remembered under the cache dir).
+sync_fdroid_repos() {
+  local config="$1" device="$2" client="$3" has_root="$4"
+  [[ "$(yq -r '.fdroid.repos == false' "$config")" == true ]] && return 0
+
+  local -a rows
+  mapfile -t rows < <(fdroid_client_repo_rows "$config")
+  [[ ${#rows[@]} -gt 0 ]] || return 0
+
+  # Without readable CE storage the database can't be checked: every repo
+  # would look missing.
+  if [[ -n "$has_root" ]] && ! ce_storage_unlocked "$device" "${TARGET_USER:-0}"
+  then
+    log_warn "$device is locked since it booted -- unlock it once to check $client's repos"
+    return 0
+  fi
+
+  local state_file db_dir row url fpr needle link
+  state_file="$CACHE_ROOT/fdroid-repo-links/$(real_device_serial "$device" | sha256sum | cut -c1-16)"
+  db_dir="/data/user/${TARGET_USER:-0}/$client/databases"
+
+  for row in "${rows[@]}"
+  do
+    IFS="$ROW_SEP" read -r url fpr <<< "$row"
+    if [[ -n "$has_root" ]]
+    then
+      needle="$(shell_escape_single_quoted "${url#*://}")"
+      if [[ "$(run_root_shell "$device" "grep -q -F '$needle' '$db_dir'/fdroid_db* 2>/dev/null && echo yes")" == yes ]]
+      then
+        [[ -n "$VERBOSE" ]] && log_skip "$client already has the repo $url"
+        continue
+      fi
+    elif [[ -f "$state_file" ]] && grep -qxF "$url" "$state_file"
+    then
+      [[ -n "$VERBOSE" ]] && log_skip "Already asked $client on $device to add $url"
+      continue
+    fi
+
+    link="$(fdroid_repo_link "$url" "$fpr")"
+    if [[ -n "$DRY_RUN" ]]
+    then
+      printf '  would ask %s to add the repo %s\n' "$client" "$url"
+      continue
+    fi
+
+    if adb -s "$device" shell "am start --user '${TARGET_USER:-0}' -a android.intent.action.VIEW -p '$(shell_escape_single_quoted "$client")' -d '$(shell_escape_single_quoted "$link")'" </dev/null >/dev/null 2>&1
+    then
+      log_warn "Confirm adding the repo $url in $client on $device"
+      if [[ -z "$has_root" ]]
+      then
+        mkdir -p "$(dirname "$state_file")"
+        printf '%s\n' "$url" >> "$state_file"
+      fi
+    else
+      log_error "Could not open $client on $device to add $url"
+    fi
+  done
+  return 0
+}
+
+# The fdroid: steps that run after the apps are installed: the client's
+# settings and repos. Nothing happens unless the client is installed.
+sync_fdroid_client() {
+  local config="$1" device="$2" cli_framework="$3"
+  local client has_root=""
+
+  # shellcheck disable=SC2016
+  [[ "$(yq -r 'has("fdroid") or ((.store // "gplay") as $d | [.apps[] | select((.store // $d) == "izzyondroid" or has("fdroid_repo"))] | length > 0)' "$config")" == true ]] || return 0
+  client="$(fdroid_client "$config")" || return 1
+  is_installed "$device" "$client" || return 0
+  resolve_root_framework "$config" "$cli_framework" "$device" >/dev/null 2>&1 && has_root=1
+
+  local rc=0
+  sync_fdroid_settings "$config" "$device" "$client" "$has_root" || rc=1
+  sync_fdroid_repos "$config" "$device" "$client" "$has_root" || rc=1
+  return "$rc"
+}
+
 # fdroidcl does its own `adb install` internally with no installer flag, so
-# fdroid-sourced apps always end up with installer=null -- nothing declaroid
-# can do about that without patching fdroidcl itself. It does have its own
-# -user flag though (defaulting to the current user itself if omitted), so
-# profile targeting still works. It has no -g/grant-permissions equivalent
-# at all (checked `fdroidcl install --help`) -- grant_permissions:/-g is a
-# no-op for every F-Droid-format store (fdroid, izzyondroid, a third-party
-# fdroid_repo), documented as a known limitation rather than silently
-# ignored.
+# an app it installs ends up with installer=null; that is why declaroid
+# installs the APK itself whenever the F-Droid client can be recorded as
+# the installer instead (or an abi: is set). fdroidcl does have its own
+# -user flag (defaulting to the current user itself if omitted), so
+# profile targeting still works on its path. It has no -g/grant-permissions
+# equivalent at all (checked `fdroidcl install --help`), so
+# grant_permissions:/-g only applies when declaroid installs the APK itself.
 install_fdroid() {
   fdroid_resolve_repo "$CURRENT_STORE" "$CURRENT_FDROID_REPO" "$CURRENT_FDROID_FPR" || return 1
 
   # An abi (the app's, else the config's) is installed from the APK
   # declaroid picks for it; without one fdroidcl picks, by the device.
+  # fdroidcl's own install can't record an installer, so as soon as the
+  # F-Droid client is there to become the installer of record (see
+  # claim_fdroid_installer), declaroid picks the APK for the device's own
+  # ABIs instead and installs it itself.
   local abis
   abis="$(current_abis)"
+  resolve_fdroid_installer
+  if [[ -z "$abis" && -n "${FDROID_INSTALLER:-}" ]]
+  then
+    abis="$(device_abis "$DEVICE_SERIAL")"
+  fi
   if [[ -n "$abis" ]]
   then
     local fetched path
     fetched="$(fetch_fdroid_apk "$CURRENT_PKG" "$FDROID_REPO_URL" "$FDROID_REPO_FPR" "$abis")" || return 1
     IFS=$'\t' read -r path _ <<< "$fetched"
-    install_apk_files "" "$path"
+    install_apk_files "${FDROID_INSTALLER:-}" "$path"
     return
   fi
 
@@ -4176,9 +4827,22 @@ install_app() {
     return 0
   fi
 
+  # F-Droid-format apps, and the F-Droid client itself, get the client as
+  # their installer of record so it can keep them updated on its own.
+  local fdroid_owned=""
+  if is_fdroid_format_store "$CURRENT_STORE" || [[ -n "${FDROID_CLIENT_PKG:-}" && "$CURRENT_PKG" == "$FDROID_CLIENT_PKG" ]]
+  then
+    resolve_fdroid_installer
+    [[ -n "${FDROID_INSTALLER:-}" ]] && fdroid_owned=1
+  fi
+
   if is_installed "$DEVICE_SERIAL" "$CURRENT_PKG"
   then
     [[ -n "$VERBOSE" ]] && log_skip "$CURRENT_NAME ($CURRENT_PKG) already installed"
+    if [[ -n "$fdroid_owned" ]]
+    then
+      claim_fdroid_installer || rc=1
+    fi
   elif [[ ${#INSTALL_ONLY_PKGS[@]} -gt 0 && -z "${INSTALL_ONLY_PKGS[$CURRENT_PKG]:-}" ]]
   then
     [[ -n "$VERBOSE" ]] && log_skip "$CURRENT_NAME ($CURRENT_PKG) not selected"
@@ -4215,7 +4879,9 @@ install_app() {
     then
       # From a Nix-built bundle (see `lock` and lib.mkBundle): a pinned,
       # hash-checked store path, no download.
-      if install_apk_files "" "$bundled"
+      local bundle_installer=""
+      [[ -n "$fdroid_owned" ]] && bundle_installer="$FDROID_INSTALLER"
+      if install_apk_files "$bundle_installer" "$bundled"
       then
         log_ok "$CURRENT_NAME ($CURRENT_PKG) installed from the bundle"
       else
@@ -4247,6 +4913,17 @@ install_app() {
       if [[ $rc -eq 0 ]]
       then
         log_ok "$CURRENT_NAME ($CURRENT_PKG) installed"
+      fi
+
+      # The client itself, installed just now: it can only become its own
+      # installer once it is there.
+      if [[ $rc -eq 0 && -z "$fdroid_owned" && "$CURRENT_PKG" == "${FDROID_CLIENT_PKG:-}" ]]
+      then
+        resolve_fdroid_installer
+        if [[ -n "${FDROID_INSTALLER:-}" ]]
+        then
+          claim_fdroid_installer || rc=1
+        fi
       fi
     fi
   fi
@@ -4435,6 +5112,19 @@ resolve_config() {
     DECLAROID_MERGED_FILE="$merged_file" yq -i ".$key = load(strenv(DECLAROID_MERGED_FILE))" "$resolved"
     rm -f "$merged_file"
   done
+
+  # fdroid: is one map, deep-merged in file order (imports, then the config
+  # itself), so a shared import can set it and a device can override a
+  # single key of it.
+  local fdroid_file
+  fdroid_file="$(mktemp --suffix=.yaml)"
+  # shellcheck disable=SC2016
+  yq eval-all '. as $item ireduce ({}; . * ($item.fdroid // {}))' "${IMPORT_FILES[@]}" "$config" > "$fdroid_file"
+  if [[ "$(yq -r 'length > 0' "$fdroid_file")" == true ]]
+  then
+    DECLAROID_MERGED_FILE="$fdroid_file" yq -i '.fdroid = load(strenv(DECLAROID_MERGED_FILE))' "$resolved"
+  fi
+  rm -f "$fdroid_file"
 
   # Normalize both forms before merging so either can override an import.
   local settings_file settings_json settings_input has_settings=""
@@ -5460,6 +6150,10 @@ cmd_apply() {
   [[ "$(yq -r 'has("settings")' "$config")" == true ]] && check_deps jq
 
   local DEVICE_SERIAL TARGET_USER ROOT_FRAMEWORK overall_rc=0
+  # Per device, read by install_app/install_fdroid (dynamic scope, like
+  # DEVICE_SERIAL): see resolve_fdroid_installer.
+  local FDROID_CLIENT_PKG FDROID_INSTALLER fdroid_device_config
+  local -a device_module_ids
   local -a PLAN_PENDING MODULE_PLAN_PENDING REMOVAL_PLAN_PENDING MODULE_REMOVAL_PLAN_PENDING
   local PLAN_SKIP_COUNT MODULE_PLAN_SKIP_COUNT MODULES_CHANGED_COUNT=0
   local device_config
@@ -5504,6 +6198,25 @@ cmd_apply() {
       continue
     fi
 
+    # fdroid: the client F-Droid-format apps are attributed to (see
+    # resolve_fdroid_installer), and on a rooted device the module that
+    # makes it a privileged system app, added to this device's modules:.
+    FDROID_INSTALLER=""
+    if ! FDROID_CLIENT_PKG="$(fdroid_installer_client "$device_config")"
+    then
+      overall_rc=1
+      FDROID_CLIENT_PKG=""
+    fi
+    if ! fdroid_device_config="$(fdroid_inject_privileged_module "$device_config" "$DEVICE_SERIAL" "$cli_root_framework")"
+    then
+      overall_rc=1
+    elif [[ "$fdroid_device_config" != "$device_config" ]]
+    then
+      [[ "$device_config" != "$config" ]] && rm -f "$device_config"
+      device_config="$fdroid_device_config"
+    fi
+    mapfile -t device_module_ids < <(yq -r '(.modules // [])[].id' "$device_config")
+
     if ! sync_settings "$device_config" "$DEVICE_SERIAL" "$TARGET_USER" "$DRY_RUN"
     then
       overall_rc=1
@@ -5524,15 +6237,15 @@ cmd_apply() {
     # module even on a device with zero modules: entries left (e.g. every
     # configured module for this device was just migrated/removed,
     # exactly the scenario that motivated this).
-    if [[ ${#configured_module_ids[@]} -gt 0 || -n "$enforce" ]]
+    if [[ ${#device_module_ids[@]} -gt 0 || -n "$enforce" ]]
     then
       if ! ROOT_FRAMEWORK="$(resolve_root_framework "$device_config" "$cli_root_framework" "$DEVICE_SERIAL")"
       then
-        [[ ${#configured_module_ids[@]} -gt 0 ]] && log_ok "Root not enabled/detected on $DEVICE_SERIAL, skipping configured module(s)"
+        [[ ${#device_module_ids[@]} -gt 0 ]] && log_ok "Root not enabled/detected on $DEVICE_SERIAL, skipping configured module(s)"
       else
         module_root_resolved=1
 
-        if [[ ${#configured_module_ids[@]} -gt 0 ]]
+        if [[ ${#device_module_ids[@]} -gt 0 ]]
         then
           build_module_plan "$device_config"
 
@@ -5751,6 +6464,11 @@ cmd_apply() {
     fi
 
     if [[ -n "$obtainium_needed" ]] && ! sync_obtainium_repos "$device_config" "$DEVICE_SERIAL" "$cli_root_framework"
+    then
+      overall_rc=1
+    fi
+
+    if [[ -n "$proceed" ]] && ! sync_fdroid_client "$device_config" "$DEVICE_SERIAL" "$cli_root_framework"
     then
       overall_rc=1
     fi

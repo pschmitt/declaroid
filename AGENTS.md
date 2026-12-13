@@ -187,9 +187,30 @@ install, quick start and the docs table; details go to `docs/`.
   in right next to the existing `user_args` array at each of those three
   call sites -- `install_local` needs no separate handling, it already
   routes through `install_apk_files`. `fdroidcl install --help` (checked
-  directly) has no `-g`-equivalent flag at all, so `install_fdroid`
-  is untouched -- documented as a real, permanent
-  no-op for `store: fdroid`/`izzyondroid`, not an oversight.
+  directly) has no `-g`-equivalent flag at all, so `-g` is a no-op for
+  `store: fdroid`/`izzyondroid` only on the fdroidcl path; when declaroid
+  installs the APK itself (an `abi:`, or the F-Droid client present, see
+  the F-Droid bullet below) it goes through `install_apk_files` and `-g`
+  applies.
+- **F-Droid auto-updates (`fdroid:`, docs/fdroid.md) rest on facts tested on
+  real devices; re-test before changing them.** `pm set-installer` cannot
+  move an app to F-Droid: the adb shell gets "Caller does not have same
+  cert as new installer package", root gets "Unknown calling UID: 0"
+  (Android 16). Reinstalling the device's own APK with `adb install -r -i
+  org.fdroid.fdroid` does it, data kept, and works for the client itself
+  too (`claim_fdroid_installer`). The privileged module's system copy must
+  be an *older* f-droid.org build than the installed one: with an equal
+  version code Android switches to the system copy, logs "Expecting better
+  updated system app; removing system app" and switches back -- it ended up
+  fine on mp4, but not a path to rely on. F-Droid 2.x has no Privileged
+  Extension support any more; it uses INSTALL_PACKAGES from 2.1 on.
+  `additional_repos.json` is only read when F-Droid creates its database.
+- **After a reboot, `/data/user/<id>` (CE storage) is unreadable, even as
+  root, until the screen is unlocked once: file names show up encrypted
+  and every app-private path reads as missing.** This once looked exactly
+  like F-Droid having lost its data directory. Check
+  `getprop sys.user.<id>.ce_available` (`ce_storage_unlocked`) before
+  concluding anything about app data, and before reading or writing it.
 - `profile: all` (or a specific id) in the config takes priority over the
   auto-detected current profile (see `effective_target_user`) -- but the
   *unset* case must keep resolving to the single auto-detected profile, not

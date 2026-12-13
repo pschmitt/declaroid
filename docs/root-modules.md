@@ -46,6 +46,10 @@ split apps already have:
   the next time it runs, forever. `modules --full` applies the same
   denylist to its own `extra` reporting.
 
+On a rooted device with the F-Droid client installed, `apply` also adds a
+module of its own, `declaroid_fdroid_privileged`, that makes F-Droid a
+privileged system app; see [F-Droid auto-updates](fdroid.md#privileged-system-app-rooted).
+
 **Every module state change -- install, removal, enable, disable -- only
 takes effect on next boot for both frameworks**: `apply` doesn't reboot
 the device for you either, so a `WRN ... module(s) changed -- reboot the

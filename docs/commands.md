@@ -31,7 +31,7 @@ $ declaroid COMMAND [OPTIONS]
 | `-f, --force-download` | apply, download | Re-download even if a cached copy exists (gplay only for `download` -- fdroid/izzyondroid cache on fdroidcl's own terms) |
 | `-b, --bundle DIR` | apply | Install apps that have a `DIR/<pkg>.apk` from there instead of their store, e.g. a bundle built by `lib.mkBundle` (default: `$DECLAROID_BUNDLE`) |
 | `--enforce` | apply | Also uninstall device apps that aren't in the config (prompts once per device); same as config `enforce: true` |
-| `-g, --grant, --grant-permissions` | apply | Pass `-g` to `adb install`/`install-multiple`, granting every runtime permission at install time instead of prompting later (gplay/github/url/local only, no-op for fdroid/izzyondroid); same as config `grant_permissions: true` |
+| `-g, --grant, --grant-permissions` | apply | Pass `-g` to `adb install`/`install-multiple`, granting every runtime permission at install time instead of prompting later (gplay/github/url/local, and fdroid/izzyondroid when declaroid installs the APK itself -- with an `abi:` or the F-Droid client on the device -- not through `fdroidcl install`); same as config `grant_permissions: true` |
 | `--reboot` | apply | Reboot the target device(s) at the end if any module(s) were installed (no-op otherwise) |
 | `-y, --yes, --noconfirm, --no-confirm` | apply, apply --enforce, uninstall, clear-cache | Skip the confirmation prompt. Apply's app/module install/uninstall/`--enforce` prompts also accept `m`/manual (`[y/N/m]`), which opens an fzf multi-select to narrow the batch down to specific apps/modules instead of all-or-nothing (requires `fzf`) |
 | `-v, --verbose` | apply | Also log each already-installed app as it's skipped, instead of just a count in the plan |
