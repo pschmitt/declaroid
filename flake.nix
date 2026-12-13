@@ -105,6 +105,8 @@
                   # the signed F-Droid index jars of the fdroid_repo tests
                   pkgs.openssl
                   pkgs.unzip
+                  # the F-Droid database tests
+                  pkgs.sqlite
                 ];
               }
               ''
@@ -133,6 +135,7 @@
               pkgs.fdroidcl
               pkgs.openssl
               pkgs.unzip
+              pkgs.sqlite
               pkgs.fzf
 
               # Lint/format/test tooling

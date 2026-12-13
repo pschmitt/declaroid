@@ -2021,6 +2021,13 @@ build_fdroid_privileged_module() {
   printf '%s\n' "$zip"
 }
 
+# False when the root framework of $1 mounts the system/ files of modules
+# only through a metamodule (APatch 11 and later) and none is installed:
+# such a module installs fine but changes nothing.
+module_mounts_work() {
+  [[ "$(run_root_shell "$1" 'if [ -f /data/adb/apd ] && grep -q metamodule /data/adb/apd && [ ! -e /data/adb/metamodule ]; then echo no; fi')" != no ]]
+}
+
 # Adds the F-Droid privileged module to $1's modules: when
 # fdroid.privileged asks for it, so the usual module plan, install,
 # reboot reminder and --enforce handling take it from there; with
@@ -2053,6 +2060,13 @@ fdroid_inject_privileged_module() {
   if ! resolve_root_framework "$config" "$cli_framework" "$device" >/dev/null
   then
     [[ "$mode" == true ]] && log_warn "fdroid.privileged needs root, which $device does not have"
+    printf '%s\n' "$config"
+    return 0
+  fi
+
+  if [[ "$mode" != false ]] && ! module_mounts_work "$device"
+  then
+    log_warn "APatch on $device only mounts the files of modules through a metamodule, and it has none: not making $client a privileged system app (install a metamodule such as meta-overlayfs first)"
     printf '%s\n' "$config"
     return 0
   fi
@@ -2157,22 +2171,6 @@ prefs_xml_apply() {
   '
 }
 
-# The repos F-Droid-format apps of $1 come from, other than F-Droid's own
-# main repo, one per line: url, fingerprint ($ROW_SEP-joined; the
-# fingerprint may be empty).
-fdroid_client_repo_rows() {
-  local config="$1" row store url fpr
-  local -A seen=()
-  while IFS="$ROW_SEP" read -r store url fpr
-  do
-    [[ -n "$store" ]] || continue
-    fdroid_resolve_repo "$store" "$url" "$fpr" 2>/dev/null || continue
-    [[ -n "$FDROID_REPO_URL" && -z "${seen[$FDROID_REPO_URL]:-}" ]] || continue
-    seen[$FDROID_REPO_URL]=1
-    printf '%s%s%s\n' "$FDROID_REPO_URL" "$ROW_SEP" "$FDROID_REPO_FPR"
-  done < <(config_fdroid_repos "$config")
-}
-
 # The fdroidrepos:// link that asks the F-Droid client to add repo $1 (with
 # the signing certificate fingerprint $2, if any).
 fdroid_repo_link() {
@@ -2249,12 +2247,463 @@ sync_fdroid_settings() {
   log_ok "$client settings updated on $device"
 }
 
-# Asks the client on $2 to add every repo the config's F-Droid-format apps
-# come from that it doesn't have yet, so it can update those apps too.
-# Android offers no silent way: the fdroidrepos:// link opens F-Droid's
-# "add repository" screen, which needs one tap. With root the client's
-# database shows which repos it already has; without root a link is only
-# opened once per device and repo (remembered under the cache dir).
+# The repos the client on a device should have, other than F-Droid's own
+# main repo, one per line: url, fingerprint ($ROW_SEP-joined; the
+# fingerprint may be empty). The repos listed under fdroid.repos come
+# first, then the ones the config's F-Droid-format apps come from.
+fdroid_client_repo_rows() {
+  local config="$1" store url fpr
+  local -A seen=()
+  while IFS="$ROW_SEP" read -r store url fpr
+  do
+    [[ -n "$store" ]] || continue
+    fdroid_resolve_repo "$store" "$url" "$fpr" 2>/dev/null || continue
+    [[ -n "$FDROID_REPO_URL" && -z "${seen[$FDROID_REPO_URL]:-}" ]] || continue
+    seen[$FDROID_REPO_URL]=1
+    printf '%s%s%s\n' "$FDROID_REPO_URL" "$ROW_SEP" "$FDROID_REPO_FPR"
+  done < <(fdroid_listed_repos "$config"; config_fdroid_repos "$config")
+}
+
+# The repos listed under fdroid.repos, in config_fdroid_repos' row format
+# (store, url, fingerprint). An entry is a URL, "izzyondroid", or a map
+# with url and fingerprint.
+fdroid_listed_repos() {
+  local config="$1"
+  # shellcheck disable=SC2016
+  yq -r '((.fdroid.repos | select(tag == "!!seq")) // [])[] | [((select(tag == "!!str")) // (select(tag == "!!map") | .url // "") // ""), ((select(tag == "!!map") | .fingerprint) // "")] | join("'"$ROW_SEP"'")' "$config" |
+    while IFS="$ROW_SEP" read -r url fpr
+    do
+      [[ -n "$url" ]] || continue
+      if [[ "$url" == izzyondroid ]]
+      then
+        printf 'izzyondroid%s%s\n' "$ROW_SEP" "$ROW_SEP"
+      else
+        printf 'fdroid%s%s%s%s\n' "$ROW_SEP" "$url" "$ROW_SEP" "$fpr"
+      fi
+    done
+}
+
+# What the client needs to add the repo $1 (pinned to the fingerprint $2,
+# may be empty) by itself: the repo's signing certificate (DER, lower case
+# hex, as F-Droid stores it), and its name and description as F-Droid's
+# localized JSON ({"en-US": ...}), $ROW_SEP-joined. Taken from the repo's
+# signed index, which is checked against the fingerprint first; without a
+# fingerprint, the key that signs the index now is trusted.
+fdroid_repo_meta() {
+  local url="$1" fpr="$2"
+  local FDROID_REPO_URL="$url" FDROID_REPO_FPR="$fpr"
+  fdroid_refresh_index >/dev/null || return 1
+
+  local jar dir sig cert
+  jar="$(fdroid_index_jars "$url")"
+  dir="$(mktemp -d)"
+  if ! unzip -q -o "$jar" 'META-INF/*' index-v1.json -d "$dir" 2>/dev/null
+  then
+    rm -rf "$dir"
+    log_error "Cannot read the index of $url"
+    return 1
+  fi
+  sig="$(find "$dir/META-INF" -maxdepth 1 \( -iname '*.RSA' -o -iname '*.DSA' -o -iname '*.EC' \) | sort | head -n 1)"
+  cert=""
+  [[ -n "$sig" ]] && cert="$(openssl pkcs7 -inform DER -in "$sig" -print_certs 2>/dev/null | openssl x509 -outform DER 2>/dev/null | od -An -v -tx1 | tr -d ' \n')"
+  if [[ ! "$cert" =~ ^[0-9a-f]+$ ]]
+  then
+    rm -rf "$dir"
+    log_error "The index of $url has no signing certificate"
+    return 1
+  fi
+  if [[ -z "$fpr" ]]
+  then
+    log_warn "$url has no fingerprint in the config: trusting the key that signs its index now ($(printf '%s' "$cert" | xxd_reverse | sha256sum | cut -c1-64))"
+  fi
+
+  local meta
+  meta="$(jq -r --arg sep "$ROW_SEP" '[({"en-US": (.repo.name // "")} | tojson), ({"en-US": (.repo.description // "")} | tojson)] | join($sep)' "$dir/index-v1.json" 2>/dev/null)"
+  rm -rf "$dir"
+  [[ -n "$meta" ]] || meta="{\"en-US\":\"$url\"}$ROW_SEP{\"en-US\":\"\"}"
+  printf '%s%s%s\n' "$cert" "$ROW_SEP" "$meta"
+}
+
+# Hex digits from stdin as bytes on stdout.
+xxd_reverse() {
+  python3 -I -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read().strip()))'
+}
+
+# $1 as an SQL string literal.
+sql_quote() {
+  printf "'%s'" "${1//\'/\'\'}"
+}
+
+# The SQL that adds a repo to F-Droid's database the way F-Droid adds one
+# itself (lowest priority, enabled, never updated, so it fetches the index
+# on its next repo update), unless a repo with that address or that
+# signing certificate is there already. $1 url, $2 certificate, $3 name
+# JSON, $4 description JSON.
+fdroid_repo_insert_sql() {
+  local url cert name desc
+  url="$(sql_quote "$1")"
+  cert="$(sql_quote "$2")"
+  name="$(sql_quote "$3")"
+  desc="$(sql_quote "$4")"
+  printf 'INSERT INTO CoreRepository (name, icon, address, webBaseUrl, timestamp, version, formatVersion, maxAge, description, certificate) SELECT %s, NULL, %s, NULL, -1, NULL, NULL, NULL, %s, %s WHERE NOT EXISTS (SELECT 1 FROM CoreRepository WHERE rtrim(address, %s) = %s COLLATE NOCASE OR (certificate = %s AND address NOT LIKE %s));\n' \
+    "$name" "$url" "$desc" "$cert" "'/'" "$url" "$cert" "'%/archive'"
+  printf 'INSERT INTO RepositoryPreferences (repoId, weight, enabled, errorCount) SELECT last_insert_rowid(), (SELECT COALESCE(MIN(weight), 2147483647) FROM RepositoryPreferences) - 2, 1, 0 WHERE changes() > 0;\n'
+}
+
+# Adds the repos (fdroid_client_repo_rows rows) the client on $1 is
+# missing straight to its database, as root: no prompt, no tap. The
+# client is stopped, its database copied to the host, the repos inserted
+# with sqlite3 and the result written back, unless the client touched
+# the database in the meantime.
+fdroid_db_add_repos() {
+  local device="$1" client="$2"
+  shift 2
+  local user="${TARGET_USER:-0}"
+
+  # Without readable CE storage the database can't be checked: every repo
+  # would look missing.
+  if ! ce_storage_unlocked "$device" "$user"
+  then
+    log_warn "$device is locked since it booted -- unlock it once to sync $client's repos"
+    return 0
+  fi
+
+  local db_dir db_esc row url fpr needle
+  local -a missing=()
+  db_dir="/data/user/$user/$client/databases"
+  db_esc="$(shell_escape_single_quoted "$db_dir")"
+  if [[ "$(run_root_shell "$device" "[ -f '$db_esc/fdroid_db' ] && echo yes")" != yes ]]
+  then
+    log_warn "$client has no database on $device yet -- open it once, then apply again"
+    return 0
+  fi
+
+  for row in "$@"
+  do
+    IFS="$ROW_SEP" read -r url fpr <<< "$row"
+    needle="$(shell_escape_single_quoted "${url#*://}")"
+    if [[ "$(run_root_shell "$device" "grep -q -F '$needle' '$db_esc'/fdroid_db* 2>/dev/null && echo yes" 60)" == yes ]]
+    then
+      [[ -n "$VERBOSE" ]] && log_skip "$client already has the repo $url"
+      continue
+    fi
+    missing+=("$row")
+  done
+  [[ ${#missing[@]} -gt 0 ]] || return 0
+
+  if [[ -n "$DRY_RUN" ]]
+  then
+    for row in "${missing[@]}"
+    do
+      printf '  would add the repo %s to %s\n' "${row%%"$ROW_SEP"*}" "$client"
+    done
+    return 0
+  fi
+  check_deps sqlite3 || return 1
+
+  local work sql meta cert name desc rc=0
+  local -a added=()
+  mkdir -p "$CACHE_ROOT"
+  work="$(mktemp -d "$CACHE_ROOT/fdroid-db.XXXXXX")"
+  sql="$work/add.sql"
+  printf 'BEGIN;\n' > "$sql"
+  for row in "${missing[@]}"
+  do
+    IFS="$ROW_SEP" read -r url fpr <<< "$row"
+    if ! meta="$(fdroid_repo_meta "$url" "$fpr")"
+    then
+      log_error "Not adding $url to $client on $device"
+      rc=1
+      continue
+    fi
+    IFS="$ROW_SEP" read -r cert name desc <<< "$meta"
+    fdroid_repo_insert_sql "$url" "$cert" "$name" "$desc" >> "$sql"
+    added+=("$url")
+  done
+  printf 'COMMIT;\n' >> "$sql"
+  if [[ ${#added[@]} -eq 0 ]]
+  then
+    rm -rf "$work"
+    return "$rc"
+  fi
+
+  # The client stays stopped from the copy to the write-back; a database
+  # (or write-ahead log) that changed anyway is left alone.
+  local remote='/data/local/tmp/declaroid-fdroid-db' client_esc stamp_cmd stamp
+  client_esc="$(shell_escape_single_quoted "$client")"
+  stamp_cmd="stat -c '%s %Y' '$db_esc/fdroid_db' '$db_esc/fdroid_db-wal' 2>/dev/null"
+  log_step "Adding ${added[*]} to $client on $device"
+  stamp="$(run_root_shell "$device" "am force-stop '$client_esc' && rm -rf '$remote' && mkdir -m 755 '$remote' && chown 2000:2000 '$remote' && for f in fdroid_db fdroid_db-wal; do if [ -f '$db_esc'/\$f ]; then cat '$db_esc'/\$f > '$remote'/\$f && chmod 644 '$remote'/\$f || exit 1; fi; done && $stamp_cmd | tr '\\n' ' '" 300)"
+  if [[ -z "$stamp" ]] || ! adb -s "$device" pull "$remote/fdroid_db" "$work/fdroid_db" </dev/null >/dev/null 2>&1
+  then
+    run_root_shell "$device" "rm -rf '$remote'" >/dev/null
+    rm -rf "$work"
+    log_error "Could not copy $client's database from $device"
+    return 1
+  fi
+  adb -s "$device" pull "$remote/fdroid_db-wal" "$work/fdroid_db-wal" </dev/null >/dev/null 2>&1 || true
+
+  local before after
+  before="$(sqlite3 "$work/fdroid_db" 'SELECT count(*) FROM CoreRepository;' 2>/dev/null)"
+  if ! sqlite3 -bail "$work/fdroid_db" < "$sql" >/dev/null 2>"$work/err" ||
+    ! after="$(sqlite3 "$work/fdroid_db" 'PRAGMA wal_checkpoint(TRUNCATE); SELECT count(*) FROM CoreRepository;' 2>/dev/null | tail -n 1)" ||
+    [[ -s "$work/fdroid_db-wal" ]]
+  then
+    log_error "Could not add the repos to $client's database: $(head -c 300 "$work/err" 2>/dev/null)"
+    run_root_shell "$device" "rm -rf '$remote'" >/dev/null
+    rm -rf "$work"
+    return 1
+  fi
+  if [[ "$after" == "$before" ]]
+  then
+    # Every repo was there already, under another address or as a mirror.
+    run_root_shell "$device" "rm -rf '$remote'" >/dev/null
+    rm -rf "$work"
+    [[ -n "$VERBOSE" ]] && log_skip "$client already has ${added[*]}"
+    return "$rc"
+  fi
+
+  if ! adb -s "$device" push "$work/fdroid_db" "$remote/fdroid_db.new" </dev/null >/dev/null 2>&1
+  then
+    run_root_shell "$device" "rm -rf '$remote'" >/dev/null
+    rm -rf "$work"
+    log_error "Could not copy $client's new database to $device"
+    return 1
+  fi
+  rm -rf "$work"
+
+  # `cat >` keeps the file's owner, mode and SELinux label; the old
+  # write-ahead log is empty (checked above) or already in the copy.
+  local result stamp_esc
+  stamp_esc="$(shell_escape_single_quoted "$stamp")"
+  result="$(run_root_shell "$device" "am force-stop '$client_esc'; if [ \"\$($stamp_cmd | tr '\\n' ' ')\" != '$stamp_esc' ]; then echo changed; elif cat '$remote/fdroid_db.new' > '$db_esc/fdroid_db' && rm -f '$db_esc/fdroid_db-wal' '$db_esc/fdroid_db-shm'; then echo ok; fi; rm -rf '$remote'" 300)"
+  case "$result" in
+    ok)
+      log_ok "Added $((after - before)) repo(s) to $client on $device: ${added[*]} (it fetches them on its next repo update)"
+      ;;
+    changed)
+      log_warn "$client changed its database on $device while the repos were being added -- apply again"
+      return 1
+      ;;
+    *)
+      log_error "Could not write $client's database on $device"
+      return 1
+      ;;
+  esac
+  return "$rc"
+}
+
+# The texts of the string resources $3... of the client $2 installed on $1
+# in every language it has, one per line; cached per client version.
+fdroid_client_strings() {
+  local device="$1" client="$2"
+  shift 2
+  local vc cache apk tmp name
+  vc="$(adb -s "$device" shell dumpsys package "$client" </dev/null 2>/dev/null | tr -d '\r' | sed -n -E 's/.*versionCode=([0-9]+).*/\1/p' | head -n 1)"
+  [[ -n "$vc" ]] || return 1
+  cache="$CACHE_ROOT/fdroid-ui-strings/$client-$vc-$(printf '%s ' "$@" | sha256sum | cut -c1-8)"
+  if [[ ! -s "$cache" ]]
+  then
+    check_deps aapt2 || return 1
+    apk="$(adb -s "$device" shell pm path --user "${TARGET_USER:-0}" "$client" </dev/null 2>/dev/null | tr -d '\r' | sed -n 's/^package://p' | grep '/base\.apk$' | head -n 1)"
+    [[ -n "$apk" ]] || return 1
+    tmp="$(mktemp -d)"
+    if ! adb -s "$device" pull "$apk" "$tmp/base.apk" </dev/null >/dev/null 2>&1
+    then
+      rm -rf "$tmp"
+      return 1
+    fi
+    mkdir -p "$(dirname "$cache")"
+    for name in "$@"
+    do
+      aapt2 dump resources "$tmp/base.apk" 2>/dev/null | awk -v want="string/$name" '
+        $1 == "resource" { p = ($3 == want); next }
+        p && /^[ \t]*\([^)]*\) "/ {
+          s = $0
+          sub(/^[ \t]*\([^)]*\) "/, "", s); sub(/"[ \t]*$/, "", s)
+          gsub(/\\/, "", s)
+          print s
+        }'
+    done | sort -u > "$cache.tmp"
+    rm -rf "$tmp"
+    [[ -s "$cache.tmp" ]] || { rm -f "$cache.tmp"; return 1; }
+    mv "$cache.tmp" "$cache"
+  fi
+  cat "$cache"
+}
+
+# The center ("x y") of the lowest node of the uiautomator dump on stdin
+# whose text is one of the lines of $DECLAROID_UI_LABELS (a screen's
+# title can read like its button: the button is the one further down).
+ui_find_label() {
+  grep -o '<node [^>]*>' | awk '
+    BEGIN {
+      n = split(ENVIRON["DECLAROID_UI_LABELS"], l, "\n")
+      for (i = 1; i <= n; i++) if (l[i] != "") want[l[i]] = 1
+    }
+    {
+      if (!match($0, / text="[^"]*"/)) next
+      t = substr($0, RSTART + 7, RLENGTH - 8)
+      gsub(/&quot;/, "\"", t); gsub(/&apos;/, "'"'"'", t); gsub(/&lt;/, "<", t); gsub(/&gt;/, ">", t); gsub(/&amp;/, "\\&", t)
+      if (!(t in want)) next
+      if (!match($0, /bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"/)) next
+      b = substr($0, RSTART + 8, RLENGTH - 9)
+      gsub(/[^0-9]+/, " ", b)
+      split(b, c, " ")
+      y = int((c[2] + c[4]) / 2)
+      if (!found || y > best_y) { found = 1; best_y = y; best_x = int((c[1] + c[3]) / 2) }
+    }
+    END { if (found) printf "%d %d\n", best_x, best_y }'
+}
+
+# Waits (up to 30s) for the client on $1, just sent a repo's link, to show
+# its preview, and prints "had" when it has the repo (one of the labels
+# $4 on screen) or "add X Y" with where its add button (labels $3) is.
+# Onboarding tips (labels $5) in the way are dismissed. Prints nothing
+# when the client never shows up (e.g. the screen is off or locked).
+fdroid_ui_preview() {
+  local device="$1" client="$2" add_labels="$3" view_labels="$4" dismiss_labels="$5"
+  local ui='/data/local/tmp/declaroid-ui.xml' attempt dump pos
+  for attempt in {1..30}
+  do
+    sleep 1
+    dump="$(adb -s "$device" shell "uiautomator dump '$ui' >/dev/null 2>&1 && cat '$ui'; rm -f '$ui'" </dev/null 2>/dev/null)"
+    [[ "$dump" == *"package=\"$client\""* ]] || continue
+    if [[ -n "$dismiss_labels" ]]
+    then
+      pos="$(DECLAROID_UI_LABELS="$dismiss_labels" ui_find_label <<< "$dump")"
+      if [[ -n "$pos" ]]
+      then
+        # shellcheck disable=SC2086 # "x y"
+        adb -s "$device" shell input tap $pos </dev/null >/dev/null 2>&1
+        continue
+      fi
+    fi
+    if [[ -n "$(DECLAROID_UI_LABELS="$view_labels" ui_find_label <<< "$dump")" ]]
+    then
+      printf 'had\n'
+      return 0
+    fi
+    pos="$(DECLAROID_UI_LABELS="$add_labels" ui_find_label <<< "$dump")"
+    if [[ -n "$pos" ]]
+    then
+      printf 'add %s\n' "$pos"
+      return 0
+    fi
+  done
+}
+
+# Adds the repos (fdroid_client_repo_rows rows) to the client on $1
+# without root: opens each one's fdroidrepos:// link and taps the client's
+# own "Add repository" button, which needs the screen on and unlocked. A
+# repo is only added once per device (remembered under the cache dir):
+# without root nothing can see which repos the client has.
+fdroid_ui_add_repos() {
+  local device="$1" client="$2"
+  shift 2
+  local state_file row url fpr
+  local -a todo=()
+  state_file="$CACHE_ROOT/fdroid-repo-links/$(real_device_serial "$device" | sha256sum | cut -c1-16)"
+  for row in "$@"
+  do
+    IFS="$ROW_SEP" read -r url fpr <<< "$row"
+    if [[ -f "$state_file" ]] && grep -qxF "$url" "$state_file"
+    then
+      [[ -n "$VERBOSE" ]] && log_skip "$client on $device has the repo $url"
+      continue
+    fi
+    todo+=("$row")
+  done
+  [[ ${#todo[@]} -gt 0 ]] || return 0
+
+  if [[ -n "$DRY_RUN" ]]
+  then
+    for row in "${todo[@]}"
+    do
+      printf '  would add the repo %s to %s\n' "${row%%"$ROW_SEP"*}" "$client"
+    done
+    return 0
+  fi
+
+  local add_labels view_labels
+  if ! add_labels="$(fdroid_client_strings "$device" "$client" repo_add_new_title repo_add_repo_and_mirror repo_add_mirror)" ||
+    ! view_labels="$(fdroid_client_strings "$device" "$client" repo_view_repo)"
+  then
+    log_error "Cannot read the buttons of $client on $device -- its repos are not synced"
+    return 1
+  fi
+
+  local dismiss_labels
+  dismiss_labels="$(fdroid_client_strings "$device" "$client" got_it)" || dismiss_labels=""
+
+  local rc=0 link client_esc res round tapped done_
+  client_esc="$(shell_escape_single_quoted "$client")"
+  # Android 13+ asks on the client's first start whether it may notify,
+  # and that dialog would cover the button. It may: it notifies about
+  # updates.
+  adb -s "$device" shell "pm grant --user '${TARGET_USER:-0}' '$client_esc' android.permission.POST_NOTIFICATIONS" </dev/null >/dev/null 2>&1 || true
+  mkdir -p "$(dirname "$state_file")"
+  for row in "${todo[@]}"
+  do
+    IFS="$ROW_SEP" read -r url fpr <<< "$row"
+    link="$(fdroid_repo_link "$url" "$fpr")"
+    # Every round opens the link again: the client then either offers the
+    # button (a tap that came too early is ignored, so tap again) or says
+    # it has the repo, which is also how a tap is confirmed.
+    done_="" tapped=""
+    for round in 1 2 3 4
+    do
+      if ! adb -s "$device" shell "am start -W --user '${TARGET_USER:-0}' -a android.intent.action.VIEW -p '$client_esc' -d '$(shell_escape_single_quoted "$link")'" </dev/null >/dev/null 2>&1
+      then
+        log_error "Could not open $client on $device to add $url"
+        break
+      fi
+      res="$(fdroid_ui_preview "$device" "$client" "$add_labels" "$view_labels" "$dismiss_labels")"
+      case "$res" in
+        had)
+          done_="${tapped:+added}"
+          done_="${done_:-had}"
+          adb -s "$device" shell input keyevent KEYCODE_BACK </dev/null >/dev/null 2>&1
+          break
+          ;;
+        add\ *)
+          [[ "$round" -lt 4 ]] || break
+          sleep 2
+          # shellcheck disable=SC2086 # "x y"
+          adb -s "$device" shell input tap ${res#add } </dev/null >/dev/null 2>&1
+          tapped=1
+          sleep 3
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+
+    case "$done_" in
+      added)
+        log_ok "Added the repo $url to $client on $device"
+        printf '%s\n' "$url" >> "$state_file"
+        ;;
+      had)
+        [[ -n "$VERBOSE" ]] && log_skip "$client on $device has the repo $url"
+        printf '%s\n' "$url" >> "$state_file"
+        ;;
+      *)
+        log_warn "Could not add the repo $url to $client on $device: is its screen on and unlocked? (apply again to retry)"
+        rc=1
+        ;;
+    esac
+  done
+  adb -s "$device" shell input keyevent KEYCODE_HOME </dev/null >/dev/null 2>&1
+  return "$rc"
+}
+
+# Makes the client on $2 have every repo fdroid.repos lists and every repo
+# the config's F-Droid-format apps come from, so it can update those apps
+# too. With root they go straight into its database; without root
+# declaroid opens each repo's link and taps the client's "Add repository"
+# button itself.
 sync_fdroid_repos() {
   local config="$1" device="$2" client="$3" has_root="$4"
   [[ "$(yq -r '.fdroid.repos == false' "$config")" == true ]] && return 0
@@ -2263,55 +2712,12 @@ sync_fdroid_repos() {
   mapfile -t rows < <(fdroid_client_repo_rows "$config")
   [[ ${#rows[@]} -gt 0 ]] || return 0
 
-  # Without readable CE storage the database can't be checked: every repo
-  # would look missing.
-  if [[ -n "$has_root" ]] && ! ce_storage_unlocked "$device" "${TARGET_USER:-0}"
+  if [[ -n "$has_root" ]]
   then
-    log_warn "$device is locked since it booted -- unlock it once to check $client's repos"
-    return 0
+    fdroid_db_add_repos "$device" "$client" "${rows[@]}"
+  else
+    fdroid_ui_add_repos "$device" "$client" "${rows[@]}"
   fi
-
-  local state_file db_dir row url fpr needle link
-  state_file="$CACHE_ROOT/fdroid-repo-links/$(real_device_serial "$device" | sha256sum | cut -c1-16)"
-  db_dir="/data/user/${TARGET_USER:-0}/$client/databases"
-
-  for row in "${rows[@]}"
-  do
-    IFS="$ROW_SEP" read -r url fpr <<< "$row"
-    if [[ -n "$has_root" ]]
-    then
-      needle="$(shell_escape_single_quoted "${url#*://}")"
-      if [[ "$(run_root_shell "$device" "grep -q -F '$needle' '$db_dir'/fdroid_db* 2>/dev/null && echo yes")" == yes ]]
-      then
-        [[ -n "$VERBOSE" ]] && log_skip "$client already has the repo $url"
-        continue
-      fi
-    elif [[ -f "$state_file" ]] && grep -qxF "$url" "$state_file"
-    then
-      [[ -n "$VERBOSE" ]] && log_skip "Already asked $client on $device to add $url"
-      continue
-    fi
-
-    link="$(fdroid_repo_link "$url" "$fpr")"
-    if [[ -n "$DRY_RUN" ]]
-    then
-      printf '  would ask %s to add the repo %s\n' "$client" "$url"
-      continue
-    fi
-
-    if adb -s "$device" shell "am start --user '${TARGET_USER:-0}' -a android.intent.action.VIEW -p '$(shell_escape_single_quoted "$client")' -d '$(shell_escape_single_quoted "$link")'" </dev/null >/dev/null 2>&1
-    then
-      log_warn "Confirm adding the repo $url in $client on $device"
-      if [[ -z "$has_root" ]]
-      then
-        mkdir -p "$(dirname "$state_file")"
-        printf '%s\n' "$url" >> "$state_file"
-      fi
-    else
-      log_error "Could not open $client on $device to add $url"
-    fi
-  done
-  return 0
 }
 
 # The fdroid: steps that run after the apps are installed: the client's
@@ -5115,11 +5521,11 @@ resolve_config() {
 
   # fdroid: is one map, deep-merged in file order (imports, then the config
   # itself), so a shared import can set it and a device can override a
-  # single key of it.
+  # single key of it; lists (fdroid.repos) add up.
   local fdroid_file
   fdroid_file="$(mktemp --suffix=.yaml)"
   # shellcheck disable=SC2016
-  yq eval-all '. as $item ireduce ({}; . * ($item.fdroid // {}))' "${IMPORT_FILES[@]}" "$config" > "$fdroid_file"
+  yq eval-all '. as $item ireduce ({}; . *+ ($item.fdroid // {}))' "${IMPORT_FILES[@]}" "$config" > "$fdroid_file"
   if [[ "$(yq -r 'length > 0' "$fdroid_file")" == true ]]
   then
     DECLAROID_MERGED_FILE="$fdroid_file" yq -i '.fdroid = load(strenv(DECLAROID_MERGED_FILE))' "$resolved"

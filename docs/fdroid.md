@@ -10,7 +10,7 @@ keeps them updated without asking:
 | F-Droid becomes the installer of record of every F-Droid-format app, and of itself | yes | yes |
 | F-Droid becomes a privileged system app (silent installs, not only updates) | yes, by default | -- |
 | `fdroid.settings` written into F-Droid's preferences | yes | -- |
-| Repos of `izzyondroid`/`fdroid_repo` apps offered to F-Droid | yes (checked every run) | yes (asked once) |
+| Repos (`fdroid.repos` and those of `izzyondroid`/`fdroid_repo` apps) added to F-Droid, no tap needed | yes (written to its database) | yes (declaroid taps the button; screen unlocked) |
 
 None of it needs configuration. The `fdroid:` section only changes the
 defaults:
@@ -20,13 +20,17 @@ fdroid:
   client: org.fdroid.fdroid   # the F-Droid client package (default)
   installer: true             # false: leave installer attribution alone
   privileged: auto            # auto (default) | true | false, see below
-  repos: true                 # false: never ask F-Droid to add repos
+  repos:                      # extra repos for F-Droid (false: manage no repos)
+    - url: https://app.futo.org/fdroid/repo
+      fingerprint: 39d47869d29cbfce4691d9f7e6946a7b6d7e6ff4883497e6e675744ecdfa6d6d
+    - izzyondroid             # the built-in IzzyOnDroid repo
   settings:                   # F-Droid's own preference keys, verbatim
     appAutoUpdates: Always    # OnlyWifi (F-Droid's default) | Always | Never
 ```
 
 `fdroid:` is merged key by key across [`imports:`](config.md), so a shared
-import can set it and a device can override one key.
+import can set it and a device can override one key; `fdroid.repos` lists
+add up.
 
 ## Installer of record
 
@@ -75,7 +79,10 @@ client installed, `apply` adds a generated module,
   permissions would refuse to boot. The deny entries also keep F-Droid
   from getting privileges it only requests for ROM builds.
 
-Like any module, it takes effect after a reboot (`--reboot`). Afterwards
+Like any module, it takes effect after a reboot (`--reboot`). APatch 11
+and later only mount a module's `system/` files through a *metamodule*
+(such as meta-overlayfs); on a device with none, `apply` skips the module
+with a warning, since it would change nothing. Afterwards
 `dumpsys package org.fdroid.fdroid` shows `SYSTEM`, `UPDATED_SYSTEM_APP`
 and `PRIVILEGED`.
 
@@ -108,15 +115,45 @@ file exists, and a device unlocked since boot.
 ## Repos
 
 F-Droid only updates an app if it knows the repo the app comes from.
-For every `izzyondroid` or `fdroid_repo` repo the config uses, `apply`
-opens F-Droid's "add repository" screen with a
-`fdroidrepos://<repo>?fingerprint=<sha256>` link, and you confirm with one
-tap. Android has no way to add a repo silently. F-Droid only reads
-`additional_repos.json` from a ROM when it creates its database, so a
-module can't do it for an existing install either.
+`apply` makes F-Droid have every repo listed under `fdroid.repos` and every
+repo the config's `izzyondroid` and `fdroid_repo` apps come from, without
+any prompt or tap:
 
-- Rooted: F-Droid's database shows which repos it already has, so the
-  link only opens for a missing one, on every run until it's added.
-- Not rooted: there is no way to tell, so each repo is asked for once per
-  device. The record is under `${XDG_CACHE_HOME:-~/.cache}/declaroid/fdroid-repo-links/`;
-  delete it to be asked again.
+```yaml
+fdroid:
+  repos:
+    - https://fdroid.example.org/repo     # a URL: its current key is trusted
+    - url: https://app.futo.org/fdroid/repo
+      fingerprint: 39d47869d29cbfce4691d9f7e6946a7b6d7e6ff4883497e6e675744ecdfa6d6d
+    - izzyondroid
+```
+
+A fingerprint is the SHA-256 of the repo's signing certificate, as F-Droid
+shows it (colons and case don't matter). Give one: without it declaroid
+trusts the key that signs the repo's index when it first adds it, and
+logs that key.
+
+- **Rooted:** declaroid reads the repo's signed index (checked against the
+  fingerprint), then adds the repo straight to F-Droid's database, the way
+  F-Droid adds a repo itself: enabled, lowest priority, with the repo's
+  certificate, name and description. F-Droid is stopped meanwhile, and
+  the database is only written back if F-Droid didn't touch it. F-Droid
+  fetches the new repo's apps on its next repo update. A repo F-Droid
+  already has, under that address or with that certificate (a mirror),
+  is left alone, enabled or not. Needs a device unlocked since boot.
+- **Not rooted:** declaroid opens F-Droid's "add repository" screen with a
+  `fdroidrepos://<repo>?fingerprint=<sha256>` link and taps the button
+  itself (it reads the button's label, in every language, from the
+  installed F-Droid). It grants F-Droid the notification permission
+  first, since Android's dialog asking for it would cover the button.
+  The screen must be on and unlocked; when it isn't, `apply` warns and
+  tries again next time. Without root nothing can see which repos
+  F-Droid has, so each repo is only added once per device. The record is
+  under `${XDG_CACHE_HOME:-~/.cache}/declaroid/fdroid-repo-links/`; delete
+  it to add them again.
+
+Android has no API to add a repo for F-Droid, and F-Droid only reads a
+ROM's `additional_repos.json` when it creates its database, so a module
+can't add one to an existing install. `fdroid.repos: false` turns repo
+management off.
+

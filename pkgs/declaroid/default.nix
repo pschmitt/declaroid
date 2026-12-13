@@ -20,6 +20,7 @@
   fdroidcl,
   openssl,
   unzip,
+  sqlite,
   fzf,
 }:
 
@@ -64,6 +65,8 @@ stdenvNoCC.mkDerivation {
           # checks the signature of a third-party F-Droid repo's index
           openssl
           unzip
+          # adds repos to a rooted device's F-Droid database
+          sqlite
           fzf
         ]
       }

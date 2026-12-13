@@ -104,6 +104,68 @@ write_config() {
   printf '%s\n' "${lines[@]}" | grep -qx "https://app.example.org/fdroid/repo${ROW_SEP}abcdef00112233445566778899aabbccddeeff00112233445566778899aabbcc"
 }
 
+@test "fdroid_client_repo_rows: fdroid.repos first, then the apps' repos, no duplicates" {
+  local cfg
+  cfg="$(write_config 'fdroid:
+  repos:
+    - https://repo.example.net/fdroid/repo/
+    - url: https://app.example.org/fdroid/repo
+      fingerprint: "abcdef00112233445566778899aabbccddeeff00112233445566778899aabbcc"
+    - izzyondroid
+apps:
+  - pkg: b
+    store: izzyondroid
+  - pkg: d
+    store: fdroid
+    fdroid_repo: https://app.example.org/fdroid/repo')"
+  run fdroid_client_repo_rows "$cfg"
+  [ "$status" -eq 0 ]
+  [ "${#lines[@]}" -eq 3 ]
+  [ "${lines[0]}" = "https://repo.example.net/fdroid/repo${ROW_SEP}" ]
+  [ "${lines[1]}" = "https://app.example.org/fdroid/repo${ROW_SEP}abcdef00112233445566778899aabbccddeeff00112233445566778899aabbcc" ]
+  [ "${lines[2]}" = "https://apt.izzysoft.de/fdroid/repo${ROW_SEP}$IZZYONDROID_REPO_FPR" ]
+}
+
+@test "fdroid_client_repo_rows: fdroid.repos: false lists nothing extra" {
+  run fdroid_listed_repos "$(write_config 'fdroid:
+  repos: false
+apps: []')"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "sql_quote doubles single quotes" {
+  run sql_quote "pschmitt's apps"
+  [ "$output" = "'pschmitt''s apps'" ]
+}
+
+@test "fdroid_repo_insert_sql: adds a repo once, at the lowest priority, enabled" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  local db="$BATS_TEST_TMPDIR/fdroid_db"
+  sqlite3 "$db" "CREATE TABLE CoreRepository (repoId INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, name TEXT NOT NULL, icon TEXT, address TEXT NOT NULL, webBaseUrl TEXT, timestamp INTEGER NOT NULL, version INTEGER, formatVersion TEXT, maxAge INTEGER, description TEXT NOT NULL, certificate TEXT NOT NULL);
+CREATE TABLE RepositoryPreferences (repoId INTEGER NOT NULL, weight INTEGER NOT NULL, enabled INTEGER NOT NULL, lastUpdated INTEGER, lastETag TEXT, userMirrors TEXT, disabledMirrors TEXT, username TEXT, password TEXT, errorCount INTEGER NOT NULL DEFAULT 0, lastError TEXT, PRIMARY KEY(repoId));
+INSERT INTO CoreRepository (name, address, timestamp, description, certificate) VALUES ('{}', 'https://f-droid.org/repo', 1, '{}', 'aa');
+INSERT INTO RepositoryPreferences (repoId, weight, enabled) VALUES (1, 100, 1);"
+  local sql
+  sql="$(fdroid_repo_insert_sql "https://example.org/repo" "bb" '{"en-US":"pschmitt'"'"'s apps"}' '{"en-US":""}')"
+  printf 'BEGIN;\n%s\nCOMMIT;\n' "$sql" | sqlite3 -bail "$db"
+  printf 'BEGIN;\n%s\nCOMMIT;\n' "$sql" | sqlite3 -bail "$db"
+  # The same certificate under another address counts as present too.
+  fdroid_repo_insert_sql "https://mirror.example.org/repo" "bb" '{}' '{}' | sqlite3 -bail "$db"
+  run sqlite3 "$db" "SELECT r.address, r.timestamp, r.name, p.weight, p.enabled FROM CoreRepository r JOIN RepositoryPreferences p USING (repoId) WHERE r.repoId > 1;"
+  [ "$output" = "https://example.org/repo|-1|{\"en-US\":\"pschmitt's apps\"}|98|1" ]
+}
+
+@test "ui_find_label: the lowest node with one of the labels, entities decoded" {
+  local dump='<hierarchy><node text="Add repository" bounds="[160,100][700,180]" /><node text="pschmitt&apos;s apps" bounds="[0,300][800,360]" /><node text="Add repository" bounds="[40,1700][1160,1820]" /></hierarchy>'
+  DECLAROID_UI_LABELS=$'Afegir repositori\nAdd repository' run ui_find_label <<< "$dump"
+  [ "$output" = "600 1760" ]
+  DECLAROID_UI_LABELS="pschmitt's apps" run ui_find_label <<< "$dump"
+  [ "$output" = "400 330" ]
+  DECLAROID_UI_LABELS="nope" run ui_find_label <<< "$dump"
+  [ -z "$output" ]
+}
+
 @test "fdroid_repo_link: fdroidrepos scheme with the fingerprint" {
   run fdroid_repo_link "https://apt.izzysoft.de/fdroid/repo" "abc"
   [ "$output" = "fdroidrepos://apt.izzysoft.de/fdroid/repo?fingerprint=abc" ]

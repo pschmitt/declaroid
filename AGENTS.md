@@ -205,6 +205,19 @@ install, quick start and the docs table; details go to `docs/`.
   fine on mp4, but not a path to rely on. F-Droid 2.x has no Privileged
   Extension support any more; it uses INSTALL_PACKAGES from 2.1 on.
   `additional_repos.json` is only read when F-Droid creates its database.
+  Repos (`sync_fdroid_repos`): with root, a row in `CoreRepository` +
+  `RepositoryPreferences` (`fdroid_repo_insert_sql`, mirroring
+  `RepositoryDao.insert(InitialRepository)`; `certificate` is the DER
+  signing cert in lower-case hex) is picked up as-is -- the "add repo"
+  screen then says it is already there. F-Droid fetches it on its next
+  periodic repo update: `cmd jobscheduler run -f` cannot hurry that,
+  WorkManager logs "Delaying execution ... before schedule". Without root
+  the fdroidrepos:// link + tap works, but a tap that lands while the
+  preview still loads is ignored (hence the re-open/re-tap rounds), the
+  screen's title reads like the button (hence the lowest match), and
+  Android 13's notification dialog covers it on F-Droid's first start
+  (hence the POST_NOTIFICATIONS grant). APatch 11+ mounts module files
+  only through a metamodule (`module_mounts_work`).
 - **After a reboot, `/data/user/<id>` (CE storage) is unreadable, even as
   root, until the screen is unlocked once: file names show up encrypted
   and every app-private path reads as missing.** This once looked exactly
