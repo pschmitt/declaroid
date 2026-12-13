@@ -53,6 +53,13 @@ setup() {
   [ "$output" = "dir/x.lock.json" ]
 }
 
+@test "lock_file_for: the config's lock_file: wins" {
+  printf 'lock_file: ~/checkout/phone.lock.json\n' > "$BATS_TEST_TMPDIR/gen.yaml"
+  HOME=/home/me run lock_file_for "$BATS_TEST_TMPDIR/gen.yaml"
+  [ "$status" -eq 0 ]
+  [ "$output" = "/home/me/checkout/phone.lock.json" ]
+}
+
 @test "lock: pins github/url apps and gplay apps, skips unwanted apps" {
   run cmd_lock -c "$CONFIG"
   # com.example.broken cannot be resolved

@@ -4,7 +4,9 @@
 
 `declaroid lock -c android/mp4.yaml` pins every app of a config that Nix
 can fetch to a URL and sha256, in `android/mp4.lock.json` (`-o FILE` to
-write elsewhere):
+write elsewhere; a config's top-level `lock_file: PATH` moves it for good,
+which a config generated into the Nix store needs, see
+[Device configs in Nix](nix-configurations.md)):
 
 - `github`: the asset of the release `apply` would pick, hashed with the
   digest GitHub publishes for it (downloaded and hashed for older assets);

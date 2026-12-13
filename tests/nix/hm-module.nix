@@ -54,6 +54,16 @@ let
             aasTokenFile = "/run/secrets/gplay-aas-token";
             sessionFile = "/run/secrets/gplay-session.json";
           };
+          configurations.watch = self.lib.declaroidConfiguration {
+            inherit pkgs;
+            name = "watch";
+            modules = [
+              {
+                device = "watchy";
+                apps."org.example.watch".name = "Watch";
+              }
+            ];
+          };
           devices.phone = {
             device = "redfin";
             store = "gplay";
@@ -111,7 +121,9 @@ pkgs.runCommand "declaroid-hm-module"
     apps=${xdg.configFile."declaroid/apps.yaml".source}
     dir=$(dirname "$(realpath "$apps")")
     [ "$(yq -r '.configs[0]' "$apps")" = devices/phone.yaml ]
-    [ "$(yq -r '.configs[1]' "$apps")" = /home/me/android/tablet.yaml ]
+    [ "$(yq -r '.configs[1]' "$apps")" = devices/watch.yaml ]
+    [ "$(yq -r '.configs[2]' "$apps")" = /home/me/android/tablet.yaml ]
+    [ "$(yq -r '.apps[0].pkg' "$dir/devices/watch.yaml")" = org.example.watch ]
     phone="$dir/devices/phone.yaml"
     [ "$(yq -r '.device' "$phone")" = redfin ]
     [ "$(yq -r '.enforce' "$phone")" = true ]

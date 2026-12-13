@@ -46,6 +46,11 @@ is not declared.
   them with `fetchurl`, and `requireFile` for Play apps, which
   `declaroid fetch` adds to the store outside Nix. `apply` installs from the
   bundle. See [Nix bundles](docs/nix-bundles.md).
+- **Device configs in Nix**: `lib.declaroidConfiguration` evaluates a
+  device config as Nix modules (shared app lists as imports, typed options,
+  merge conflicts at evaluation time) and writes the YAML; `declaroid
+  to-nix` converts a YAML config. See
+  [Device configs in Nix](docs/nix-configurations.md).
 - **Search, add, download**: find a package id across stores, append it to
   the config or save its APK. See
   [Search, add and download](docs/search.md).
@@ -57,7 +62,8 @@ nix run github:pschmitt/declaroid -- --help
 ```
 
 The flake also provides a Home Manager module (`programs.declaroid`),
-which can declare the device configs themselves in Nix.
+which can declare the device configs themselves in Nix (see
+[Device configs in Nix](docs/nix-configurations.md)).
 Without Nix, put the script on `PATH` with its dependencies. See
 [Install](docs/install.md).
 

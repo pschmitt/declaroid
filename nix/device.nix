@@ -1,0 +1,282 @@
+# The options of one declaroid device config, as a module: what
+# `lib.declaroidConfiguration` evaluates and what each of the Home Manager
+# module's `programs.declaroid.devices.<name>` is. Every top-level key of a
+# declaroid config is accepted (freeform); the options below add types,
+# merging and the build outputs. Curried on `self` for `self.lib.mkBundle`.
+{ self }:
+{
+  config,
+  lib,
+  pkgs,
+  name,
+  ...
+}:
+let
+  inherit (lib) mkOption types;
+
+  # Freeform values: anything YAML can hold. Equal definitions merge,
+  # unequal scalars conflict (use lib.mkDefault/mkForce), lists concatenate,
+  # attribute sets merge key by key.
+  freeform = types.attrsOf types.anything;
+
+  # A list of entries, or an attribute set keyed by `key`: lists from
+  # several modules turn into one attribute set, so a device can change or
+  # drop one entry that a shared module declares.
+  listOrAttrsOf =
+    key: elemType:
+    types.coercedTo (types.listOf (types.attrsOf types.anything)) (
+      entries: lib.listToAttrs (map (e: lib.nameValuePair e.${key} e) entries)
+    ) (types.attrsOf elemType);
+
+  appModule =
+    { name, ... }:
+    {
+      freeformType = freeform;
+      options = {
+        enable = mkOption {
+          type = types.bool;
+          default = true;
+          description = ''
+            Whether the config lists this app at all. `false` leaves it out
+            (declaroid then neither installs nor, under `enforce`, removes
+            it); use `state.installed = false` to have it removed.
+          '';
+        };
+        name = mkOption {
+          type = types.str;
+          description = "Display name of the app.";
+        };
+        pkg = mkOption {
+          type = types.str;
+          default = name;
+          defaultText = lib.literalMD "the attribute name";
+          description = "Android package id.";
+        };
+        apk = mkOption {
+          type = types.nullOr types.package;
+          default = null;
+          description = ''
+            An APK built or fetched by Nix (`fetchurl`, an app's own
+            package). It goes into the bundle, so `apply` installs it from
+            there; the entry's `store:` remains the fallback.
+          '';
+        };
+      };
+    };
+
+  moduleModule =
+    { name, ... }:
+    {
+      freeformType = freeform;
+      options = {
+        enable = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Whether the config lists this root module at all.";
+        };
+        id = mkOption {
+          type = types.str;
+          default = name;
+          defaultText = lib.literalMD "the attribute name";
+          description = "Module id (`/data/adb/modules/<id>`).";
+        };
+      };
+    };
+
+  nullOr =
+    t: description:
+    mkOption {
+      type = types.nullOr t;
+      default = null;
+      inherit description;
+    };
+
+  # Drops what is not set, recursively through attribute sets.
+  clean =
+    v:
+    if lib.isAttrs v && !lib.isDerivation v then
+      lib.mapAttrs (_: clean) (lib.filterAttrs (_: x: x != null) v)
+    else if lib.isList v then
+      map clean v
+    else
+      v;
+
+  enabled = attrs: lib.filter (e: e.enable) (lib.attrValues attrs);
+
+  # Left out of the YAML when empty.
+  emptyDroppable = [
+    "apps"
+    "modules"
+    "settings"
+  ];
+in
+{
+  freeformType = freeform;
+
+  options = {
+    device = nullOr (types.either types.str (types.listOf types.str)) ''
+      The device(s) this config is for: a codename (`ro.product.device`),
+      model, serial or host; see declaroid's docs/config.md.
+    '';
+    store = nullOr types.str "Default store of the apps (`gplay`, `fdroid`, ...).";
+    enforce = nullOr types.bool "Remove apps that the config does not list.";
+    grant_permissions = nullOr types.bool "Grant runtime permissions without prompts.";
+    abi = nullOr (types.either types.str (types.listOf types.str)) ''
+      The CPU ABI(s) of the device (a list is an ordered preference). Picks
+      the build of F-Droid, IzzyOnDroid and `fdroid_repo` apps that come in
+      per-ABI builds when `declaroid lock` runs without the device, and the
+      architecture of Google Play downloads.
+    '';
+
+    apps = mkOption {
+      type = listOrAttrsOf "pkg" (types.submodule appModule);
+      default = { };
+      example = lib.literalExpression ''
+        {
+          "com.google.android.apps.maps".name = "Google Maps";
+          "com.aurora.store" = { name = "Aurora Store"; store = "fdroid"; };
+        }
+      '';
+      description = ''
+        The apps, keyed by package id; each takes every key of a declaroid
+        `apps:` entry. A list of entries (as in YAML) works too.
+      '';
+    };
+
+    modules = mkOption {
+      type = listOrAttrsOf "id" (types.submodule moduleModule);
+      default = { };
+      description = ''
+        The root modules, keyed by module id; each takes every key of a
+        declaroid `modules:` entry. A list of entries works too.
+      '';
+    };
+
+    settings = mkOption {
+      type = types.submodule {
+        freeformType = freeform;
+        options = {
+          clock = nullOr (types.enum [
+            "12h"
+            "24h"
+          ]) "Clock format.";
+          hostname = nullOr types.str "The Android device name.";
+          battery_percentage = nullOr types.bool "Show the battery percentage.";
+          charging_limit = nullOr (types.either (types.ints.between 1 100) (types.enum [ false ])) ''
+            Stop charging at this percentage (`false`: no limit). Which
+            values a device offers depends on its vendor; see declaroid's
+            docs/config.md.
+          '';
+          slow_charging = nullOr types.bool "Asus \"Steady charging\".";
+          raw = mkOption {
+            type = types.listOf (types.attrsOf types.anything);
+            default = [ ];
+            description = "Other SettingsProvider values (`namespace`, `key`, `value`).";
+          };
+        };
+      };
+      default = { };
+      description = "Android settings (declaroid's `settings:`).";
+    };
+
+    yamlImports = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [ "/home/me/android/imports/base.yaml" ];
+      description = ''
+        Absolute paths of YAML config fragments for declaroid's own
+        `imports:` (resolved when declaroid runs, not by Nix). Nix modules
+        go into the module system's `imports` instead.
+      '';
+    };
+
+    lockFile = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = ''
+        A `declaroid lock` file whose APKs go into the bundle.
+      '';
+    };
+
+    lockPath = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "/home/me/nixos-config/android/phone.lock.json";
+      description = ''
+        Absolute path that `declaroid lock` writes and `fetch` reads
+        (`lock_file:`); by default the config's path with `.lock.json`,
+        which for a generated config is in the read-only Nix store. Usually
+        the checkout path of `lockFile`.
+      '';
+    };
+
+    build = {
+      config = mkOption {
+        type = types.attrsOf types.anything;
+        readOnly = true;
+        description = "The device config as declaroid reads it.";
+      };
+      apks = mkOption {
+        type = types.attrsOf types.package;
+        readOnly = true;
+        description = "The `apk`s of the apps, by package id.";
+      };
+      yaml = mkOption {
+        type = types.package;
+        readOnly = true;
+        description = "The device config as a YAML file.";
+      };
+      bundle = mkOption {
+        type = types.package;
+        readOnly = true;
+        description = "The APK bundle of `lockFile` and the apps' `apk`s.";
+      };
+    };
+  };
+
+  config.build = {
+    config = lib.filterAttrs (n: v: !(lib.elem n emptyDroppable && (v == [ ] || v == { }))) (
+      clean (
+        removeAttrs config [
+          "_module"
+          "build"
+          "yamlImports"
+          "lockFile"
+          "lockPath"
+        ]
+        // {
+          apps = map (
+            app:
+            removeAttrs app [
+              "enable"
+              "apk"
+            ]
+          ) (enabled config.apps);
+          modules = map (m: removeAttrs m [ "enable" ]) (enabled config.modules);
+          settings = config.settings // lib.optionalAttrs (config.settings.raw == [ ]) { raw = null; };
+        }
+        # A shorthand Home Manager definition can still spell it `imports`.
+        // lib.optionalAttrs (config.yamlImports != [ ] || config ? imports) {
+          imports = (config.imports or [ ]) ++ config.yamlImports;
+        }
+        // lib.optionalAttrs (config.lockPath != null) { lock_file = config.lockPath; }
+      )
+    );
+
+    apks = lib.listToAttrs (
+      map (app: lib.nameValuePair app.pkg app.apk) (
+        lib.filter (app: app.apk != null) (enabled config.apps)
+      )
+    );
+
+    yaml = (pkgs.formats.yaml { }).generate "${
+      if name != null then name else "declaroid"
+    }.yaml" config.build.config;
+
+    bundle = self.lib.mkBundle pkgs {
+      name = "declaroid-bundle${lib.optionalString (name != null) "-${name}"}";
+      lockFiles = lib.optional (config.lockFile != null) config.lockFile;
+      inherit (config.build) apks;
+    };
+  };
+}

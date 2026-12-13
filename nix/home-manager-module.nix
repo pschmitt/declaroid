@@ -14,98 +14,36 @@ let
   system = pkgs.stdenv.hostPlatform.system;
   yaml = pkgs.formats.yaml { };
 
-  appModule = {
-    freeformType = yaml.type;
-    options = {
-      name = lib.mkOption {
-        type = lib.types.str;
-        description = "Display name of the app.";
-      };
-      pkg = lib.mkOption {
-        type = lib.types.str;
-        description = "Android package id.";
-      };
-      apk = lib.mkOption {
-        type = lib.types.nullOr lib.types.package;
-        default = null;
-        description = ''
-          An APK built or fetched by Nix (`fetchurl`, an app's own
-          package). It goes into the bundle, so `apply` installs it from
-          there; the entry's `store:` remains the fallback.
-        '';
-      };
-    };
-  };
-
-  deviceModule = {
-    freeformType = yaml.type;
-    options = {
-      apps = lib.mkOption {
-        type = lib.types.listOf (lib.types.submodule appModule);
-        default = [ ];
-        description = "The device's `apps:` entries (any declaroid app key).";
-      };
-      abi = lib.mkOption {
-        type = lib.types.nullOr (lib.types.either lib.types.str (lib.types.listOf lib.types.str));
-        default = null;
-        example = "arm64-v8a";
-        description = ''
-          The CPU ABI(s) of the device (the config's top-level `abi:`; a list
-          is an ordered preference). Picks the build of F-Droid,
-          IzzyOnDroid and `fdroid_repo` apps that come in per-ABI builds
-          when `declaroid lock` runs without the device, and the
-          architecture of Google Play downloads.
-        '';
-      };
-      lockFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.path;
-        default = null;
-        description = ''
-          A `declaroid lock` file whose APKs go into the bundle (for a
-          config kept as YAML in a repository).
-        '';
-      };
-    };
-  };
-
-  # The YAML of a device: its settings as declaroid reads them.
-  deviceConfig =
-    device:
-    lib.filterAttrs (_: v: v != null) (builtins.removeAttrs device [ "lockFile" ])
-    // {
-      apps = map (
-        app: lib.filterAttrs (_: v: v != null) (builtins.removeAttrs app [ "apk" ])
-      ) device.apps;
-    };
+  # Devices declared here and evaluated configurations, as one set of
+  # device modules' config.
+  devices = cfg.devices // lib.mapAttrs (_: configuration: configuration.config) cfg.configurations;
 
   # One directory: apps.yaml, a meta config over devices/<name>.yaml.
   # declaroid resolves configs: next to the real path of apps.yaml, which is
   # this directory.
   # Real files, not links: a link would make realpath leave the directory.
+  # The YAML is generated here, with this pkgs, not taken from a
+  # configuration's build.yaml, which may be for another system.
   configDir = pkgs.runCommand "declaroid-config" { } (
     ''
       mkdir -p "$out/devices"
       cp ${
         yaml.generate "apps.yaml" {
-          configs = map (name: "devices/${name}.yaml") (builtins.attrNames cfg.devices) ++ cfg.extraConfigs;
+          configs = map (name: "devices/${name}.yaml") (builtins.attrNames devices) ++ cfg.extraConfigs;
         }
       } "$out/apps.yaml"
     ''
     + lib.concatStrings (
       lib.mapAttrsToList (name: device: ''
-        cp ${yaml.generate "${name}.yaml" (deviceConfig device)} "$out/devices/${name}.yaml"
-      '') cfg.devices
+        cp ${yaml.generate "${name}.yaml" device.build.config} "$out/devices/${name}.yaml"
+      '') devices
     )
   );
 
   bundle = self.lib.mkBundle pkgs {
     name = "declaroid-bundle";
-    lockFiles = lib.filter (f: f != null) (lib.mapAttrsToList (_: d: d.lockFile) cfg.devices);
-    apks = lib.listToAttrs (
-      lib.concatMap (
-        device: map (app: lib.nameValuePair app.pkg app.apk) (lib.filter (app: app.apk != null) device.apps)
-      ) (builtins.attrValues cfg.devices)
-    );
+    lockFiles = lib.filter (f: f != null) (lib.mapAttrsToList (_: d: d.lockFile) devices);
+    apks = lib.foldl' (acc: d: acc // d.build.apks) { } (lib.attrValues devices);
   };
 in
 {
@@ -171,7 +109,13 @@ in
     };
 
     devices = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule deviceModule);
+      type = lib.types.attrsOf (
+        lib.types.submoduleWith {
+          modules = [ self.declaroidModules.default ];
+          specialArgs = { inherit pkgs; };
+          shorthandOnlyDefinesConfig = true;
+        }
+      );
       default = { };
       example = lib.literalExpression ''
         {
@@ -179,27 +123,38 @@ in
             device = "redfin";
             store = "gplay";
             enforce = true;
-            apps = [
-              { name = "Google Maps"; pkg = "com.google.android.apps.maps"; }
-              { name = "Aurora Store"; pkg = "com.aurora.store"; store = "fdroid"; }
-              {
+            apps = {
+              "com.google.android.apps.maps".name = "Google Maps";
+              "com.aurora.store" = { name = "Aurora Store"; store = "fdroid"; };
+              "org.example.app" = {
                 name = "My app";
-                pkg = "org.example.app";
                 store = "github";
                 repo = "example/app";
                 apk = pkgs.fetchurl { url = "https://example.org/app.apk"; hash = "sha256-..."; };
-              }
-            ];
+              };
+            };
           };
         }
       '';
       description = ''
-        Device configs declared in Nix, one per attribute; each takes every
-        top-level key of a declaroid config (`device`, `store`, `enforce`,
-        `root`, `xposed`, `obtainium`, ...). They become
-        `''${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/apps.yaml`, a meta
-        config that applies them all, and their `apk`s and `lockFile`s
-        become the default `bundle`. Conflicts with `configPath`.
+        Device configs declared in Nix, one per attribute, with the options
+        of `declaroidModules.default` (docs/nix-configurations.md); each
+        also takes every other top-level key of a declaroid config. They
+        become `''${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/apps.yaml`, a
+        meta config that applies them all, together with `configurations`,
+        and their `apk`s and `lockFile`s become the default `bundle`.
+        Conflicts with `configPath`.
+      '';
+    };
+
+    configurations = lib.mkOption {
+      type = lib.types.attrsOf lib.types.raw;
+      default = { };
+      example = lib.literalExpression "inputs.self.declaroidConfigurations";
+      description = ''
+        Device configs evaluated with `lib.declaroidConfiguration`, for
+        example a flake's `declaroidConfigurations`. Applied like `devices`
+        (their YAML and bundle are built with this configuration's pkgs).
       '';
     };
 
@@ -248,8 +203,12 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.devices == { } || cfg.configPath == null;
+        assertion = devices == { } || cfg.configPath == null;
         message = "programs.declaroid: set either devices or configPath, not both.";
+      }
+      {
+        assertion = lib.intersectAttrs cfg.devices cfg.configurations == { };
+        message = "programs.declaroid: a device is in both devices and configurations.";
       }
       {
         assertion = cfg.gplay.aasTokenFile == null || cfg.gplay.email != null;
@@ -274,7 +233,7 @@ in
       DECLAROID_GPLAY_CLI_SESSION = cfg.gplay.sessionFile;
     };
 
-    programs.declaroid.bundle = lib.mkIf (cfg.devices != { }) (lib.mkDefault bundle);
+    programs.declaroid.bundle = lib.mkIf (devices != { }) (lib.mkDefault bundle);
 
     xdg.configFile = {
       "declaroid/bundle" = lib.mkIf (cfg.bundle != null) (
@@ -282,7 +241,7 @@ in
       );
 
       # The device configs too, for `declaroid -c ~/.config/declaroid/devices/NAME.yaml`.
-      "declaroid/devices" = lib.mkIf (cfg.devices != { }) {
+      "declaroid/devices" = lib.mkIf (devices != { }) {
         source = "${configDir}/devices";
       };
 
@@ -290,7 +249,7 @@ in
         (lib.mkIf (cfg.configPath != null) {
           source = config.lib.file.mkOutOfStoreSymlink cfg.configPath;
         })
-        (lib.mkIf (cfg.devices != { }) { source = "${configDir}/apps.yaml"; })
+        (lib.mkIf (devices != { }) { source = "${configDir}/apps.yaml"; })
       ];
     };
   };

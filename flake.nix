@@ -51,6 +51,29 @@
       # APKs of a declaroid lock file as one directory (see nix/bundle.nix).
       lib.mkBundle = pkgs: pkgs.callPackage ./nix/bundle.nix { };
 
+      # A device config as Nix modules (see docs/nix-configurations.md):
+      #   lib.declaroidConfiguration { inherit pkgs; name = "phone"; modules = [ ./phone.nix ]; }
+      # evaluates them like nixosSystem does a host; the result's
+      # config.build.yaml is the config declaroid reads, config.build.bundle
+      # its APKs. Home Manager's programs.declaroid.configurations takes it.
+      lib.declaroidConfiguration =
+        {
+          pkgs,
+          modules,
+          name ? null,
+          specialArgs ? { },
+        }:
+        nixpkgs.lib.evalModules {
+          specialArgs = {
+            inherit pkgs name;
+          }
+          // specialArgs;
+          modules = [ self.declaroidModules.default ] ++ modules;
+        };
+
+      # The options of one device config, for lib.evalModules of your own.
+      declaroidModules.default = import ./nix/device.nix { inherit self; };
+
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
 
       # `nix flake check` builds these: shellcheck + `bash -n` against the
@@ -78,6 +101,8 @@
               '';
 
           hm-module = import ./tests/nix/hm-module.nix { inherit self pkgs; };
+
+          configuration = import ./tests/nix/configuration.nix { inherit self pkgs; };
 
           bundle-requirefile = import ./tests/nix/bundle.nix { inherit self pkgs; };
 

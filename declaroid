@@ -198,6 +198,10 @@ ${C_BOLD}Commands:${C_RESET}
               Remove cached APK downloads (all of them, or just PKG(s) given)
   ${C_CYAN}generate-config${C_RESET}, ${C_CYAN}dump${C_RESET}
               Print a YAML config seeded from what's installed on a device
+  ${C_CYAN}to-nix${C_RESET} [--fragment] [FILE]
+              Print a YAML config (FILE or -c) as a Nix module for
+              lib.declaroidConfiguration; --fragment for a shared file that
+              others import (its store:/enforce:/... become lib.mkDefault)
 
 ${C_BOLD}Options:${C_RESET}
   ${C_YELLOW}-c, --config FILE${C_RESET}       Path to the apps YAML config (default: ${DEFAULT_CONFIG})
@@ -4197,10 +4201,23 @@ resolve_bundle_dir() {
   log_warn "APK bundle $value is neither a directory nor a flake installable, ignoring it"
 }
 
-# The lock file that belongs to CONFIG: the same path with .lock.json
-# instead of the YAML extension (android/mp4.yaml -> android/mp4.lock.json).
+# The lock file that belongs to CONFIG: its `lock_file:` if it has one (a
+# config generated into the read-only Nix store points it at a checkout),
+# else the same path with .lock.json instead of the YAML extension
+# (android/mp4.yaml -> android/mp4.lock.json).
 lock_file_for() {
   local config="$1"
+  local lock_file=""
+  if [[ -f "$config" ]]
+  then
+    lock_file="$(yq -r '.lock_file // ""' "$config")" || return 1
+  fi
+  if [[ -n "$lock_file" ]]
+  then
+    # shellcheck disable=SC2088 # a literal ~ to expand
+    printf '%s\n' "${lock_file/#\~/$HOME}"
+    return 0
+  fi
   printf '%s.lock.json\n' "${config%.y*ml}"
 }
 
@@ -10186,6 +10203,112 @@ cmd_generate_config() {
   fi
 }
 
+# The jq program of `to-nix`: a declaroid config (as JSON) as a Nix module
+# for lib.declaroidConfiguration. apps:/modules: become attribute sets keyed
+# by pkg/id (the last entry of a pkg wins, as when declaroid merges
+# imports), imports: become module imports of the same paths with .nix, and
+# with $fragment the scalars that cascade from an import (store, enforce,
+# ...) are lib.mkDefault, so the importing module's own value wins as it
+# does in YAML.
+# shellcheck disable=SC2016 # a jq program, not shell
+TO_NIX_JQ='
+def nixstr:
+  "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"") | gsub("\\$\\{"; "\\${")
+          | gsub("\n"; "\\n") | gsub("\t"; "\\t")) + "\"";
+def nixkey:
+  if test("^[A-Za-z_][A-Za-z0-9_\u0027-]*$")
+     and (IN("if", "then", "else", "let", "in", "with", "rec", "inherit", "assert", "or") | not)
+  then . else nixstr end;
+def nix($ind):
+  if type == "object" then
+    if length == 0 then "{ }"
+    else "{\n" + ([to_entries[] | $ind + "  " + (.key | nixkey) + " = " + (.value | nix($ind + "  ")) + ";\n"] | join("")) + $ind + "}"
+    end
+  elif type == "array" then
+    if length == 0 then "[ ]"
+    else "[\n" + ([.[] | $ind + "  " + nix($ind + "  ") + "\n"] | join("")) + $ind + "]"
+    end
+  elif type == "string" then nixstr
+  elif type == "null" then "null"
+  else tostring
+  end;
+def keyed($k):
+  map(if has($k) then {key: .[$k], value: del(.[$k])}
+      else error("an entry without \($k): \(tojson)") end)
+  | from_entries;
+def nixpath:
+  sub("\\.ya?ml$"; ".nix")
+  | if test("^[A-Za-z0-9._/+-]+$") | not then error("cannot write \(.) as a Nix path")
+    elif startswith("/") or startswith("./") or startswith("../") then .
+    else "./" + .
+    end;
+["enforce", "grant_permissions", "store", "gplay_backend", "abi", "obtainium_auto_track"] as $cascading
+| if has("configs") then error("a meta config (configs:) has no Nix module; convert each device config") else . end
+| if (.apps | type) == "array" then .apps |= keyed("pkg") else . end
+| if (.modules | type) == "array" then .modules |= keyed("id") else . end
+| ($fragment != "" and any(keys[]; IN($cascading[]))) as $lib
+| (if $lib then "{ lib, ... }:\n" else "{ ... }:\n" end)
+  + "{\n"
+  + ([to_entries[]
+      | if .key == "imports" then
+          "  imports = [\n" + ([.value[] | "    " + nixpath + "\n"] | join("")) + "  ];\n"
+        elif $fragment != "" and (.key | IN($cascading[])) then
+          "  \(.key | nixkey) = lib.mkDefault \(.value | nix("  "));\n"
+        else
+          "  \(.key | nixkey) = \(.value | nix("  "));\n"
+        end]
+     | join(""))
+  + "}"
+'
+
+# Prints a YAML config as a Nix module (see TO_NIX_JQ). Comments are lost.
+cmd_to_nix() {
+  local config="$DEFAULT_CONFIG"
+  local fragment=""
+
+  while [[ -n "${1:-}" ]]
+  do
+    case "$1" in
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -c|--config)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        config="$2"
+        shift 2
+        ;;
+      --fragment)
+        fragment=1
+        shift
+        ;;
+      -k|--dry-run|--dryrun)
+        shift
+        ;;
+      -*)
+        log_error "Unknown option: $1"
+        usage >&2
+        return 2
+        ;;
+      *)
+        config="$1"
+        shift
+        ;;
+    esac
+  done
+
+  check_deps yq jq
+
+  if [[ ! -f "$config" ]]
+  then
+    log_error "Config file not found: $config"
+    return 2
+  fi
+
+  printf '# Converted from %s by declaroid to-nix.\n' "$(basename "$config")"
+  yq -o json '.' "$config" | jq -r --arg fragment "$fragment" "$TO_NIX_JQ"
+}
+
 main() {
   if [[ -z "${1:-}" ]]
   then
@@ -10236,6 +10359,9 @@ main() {
       ;;
     generate-config|dump)
       cmd_generate_config "$@"
+      ;;
+    to-nix)
+      cmd_to_nix "$@"
       ;;
     *)
       log_error "Unknown command: $command"
