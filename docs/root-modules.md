@@ -35,6 +35,8 @@ split apps already have:
   Magisk/APatch's own job, done during next boot, not something declaroid
   does directly (an outright `rm -rf` against a mounted module isn't
   safe, and isn't how either framework expects removal to happen).
+  A configured module that still carries the marker (the config changed
+  before the reboot) gets it deleted by `apply`, so it stays.
 - `apply --enforce` also uninstalls (same `remove` marker) any
   device-installed module with no matching `id:` entry anywhere in the
   config, the same "anything undeclared" semantics `--enforce` already

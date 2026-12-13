@@ -21,6 +21,12 @@ setup() {
         ;;
     esac
   }
+
+  MARKED_REMOVED=""
+  # shellcheck disable=SC2329
+  is_module_marked_removed() {
+    [[ " $MARKED_REMOVED " == *" $2 "* ]]
+  }
 }
 
 @test "build_module_plan: splits pending vs already-installed, excludes state.installed:false entirely" {
@@ -36,4 +42,19 @@ setup() {
 
   [ "${#MODULE_REMOVAL_PLAN_PENDING[@]}" -eq 1 ]
   [[ "${MODULE_REMOVAL_PLAN_PENDING[0]}" == *$'\t'"remove-module" ]]
+}
+
+@test "build_module_plan: an installed module marked for removal is pending again" {
+  MARKED_REMOVED="installed-module"
+  build_module_plan "$CONFIG"
+
+  [ "$MODULE_PLAN_SKIP_COUNT" -eq 0 ]
+  [ "${#MODULE_PLAN_PENDING[@]}" -eq 2 ]
+}
+
+@test "build_module_removal_plan: a module already marked for removal is not pending" {
+  MARKED_REMOVED="remove-module"
+  build_module_removal_plan "$CONFIG"
+
+  [ "${#MODULE_REMOVAL_PLAN_PENDING[@]}" -eq 0 ]
 }

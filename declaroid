@@ -2066,7 +2066,7 @@ fdroid_inject_privileged_module() {
 
   if [[ "$mode" != false ]] && ! module_mounts_work "$device"
   then
-    log_warn "APatch on $device only mounts the files of modules through a metamodule, and it has none: not making $client a privileged system app (install a metamodule such as meta-overlayfs first)"
+    log_warn "APatch on $device only mounts the files of modules through a metamodule, and it has none: not making $client a privileged system app (install a metamodule such as Magic Mount-rs or meta-overlayfs first)"
     printf '%s\n' "$config"
     return 0
   fi
@@ -3717,6 +3717,28 @@ is_module_disabled() {
   [[ -n "$(run_root_shell "$device" "[ -f '/data/adb/modules/$module_id_esc/disable' ] && echo yes")" ]]
 }
 
+# True if $2's module directory on $1 carries the `remove` marker, i.e. it
+# is still there but goes away at the next boot (see uninstall_module).
+is_module_marked_removed() {
+  local device="$1"
+  local module_id="$2"
+  local module_id_esc
+  module_id_esc="$(shell_escape_single_quoted "$module_id")"
+
+  [[ -n "$(run_root_shell "$device" "[ -f '/data/adb/modules/$module_id_esc/remove' ] && echo yes")" ]]
+}
+
+# Takes back an uninstall_module that has not happened yet: deletes the
+# `remove` marker, so the module stays at the next boot.
+restore_module() {
+  local device="$1"
+  local module_id="$2"
+  local module_id_esc
+  module_id_esc="$(shell_escape_single_quoted "$module_id")"
+
+  run_root_shell "$device" "rm -f '/data/adb/modules/$module_id_esc/remove'" >/dev/null
+}
+
 # Marks $2's module directory on $1 for removal by touching its `remove`
 # marker file -- the actual directory deletion is Magisk/APatch's own job,
 # performed during next boot before anything else mounts (same reasoning
@@ -3880,7 +3902,21 @@ install_module_app() {
     return 0
   fi
 
-  if is_module_installed "$DEVICE_SERIAL" "$CURRENT_MODULE_ID"
+  if is_module_installed "$DEVICE_SERIAL" "$CURRENT_MODULE_ID" &&
+    is_module_marked_removed "$DEVICE_SERIAL" "$CURRENT_MODULE_ID"
+  then
+    log_step "Keeping module $CURRENT_MODULE_NAME ($CURRENT_MODULE_ID), which was marked for removal"
+
+    if [[ -n "$DRY_RUN" ]]
+    then
+      printf '  would delete the remove marker of %s\n' "$CURRENT_MODULE_ID"
+    elif restore_module "$DEVICE_SERIAL" "$CURRENT_MODULE_ID"
+    then
+      MODULES_CHANGED_COUNT=$((MODULES_CHANGED_COUNT + 1))
+    else
+      rc=1
+    fi
+  elif is_module_installed "$DEVICE_SERIAL" "$CURRENT_MODULE_ID"
   then
     [[ -n "$VERBOSE" ]] && log_skip "$CURRENT_MODULE_NAME ($CURRENT_MODULE_ID) already installed"
   elif [[ ${#MODULE_INSTALL_ONLY_IDS[@]} -gt 0 && -z "${MODULE_INSTALL_ONLY_IDS[$CURRENT_MODULE_ID]:-}" ]]
@@ -3923,6 +3959,12 @@ uninstall_module_app() {
     return 0
   fi
 
+  if is_module_marked_removed "$DEVICE_SERIAL" "$CURRENT_MODULE_ID"
+  then
+    log_skip "$CURRENT_MODULE_NAME ($CURRENT_MODULE_ID) already goes away at the next boot"
+    return 0
+  fi
+
   log_step "Uninstalling module $CURRENT_MODULE_NAME ($CURRENT_MODULE_ID)"
 
   if [[ -n "$DRY_RUN" ]]
@@ -3962,7 +4004,8 @@ build_module_plan() {
     # pending install nor a skip-count here.
     [[ "$state_installed" == false ]] && continue
 
-    if is_module_installed "$DEVICE_SERIAL" "$id"
+    if is_module_installed "$DEVICE_SERIAL" "$id" &&
+      ! is_module_marked_removed "$DEVICE_SERIAL" "$id"
     then
       MODULE_PLAN_SKIP_COUNT=$((MODULE_PLAN_SKIP_COUNT + 1))
     else
@@ -4007,7 +4050,8 @@ build_module_removal_plan() {
     [[ -z "$row" ]] && continue
     IFS="$ROW_SEP" read -r id name _source _repo _asset _url _path state_installed _state_disabled <<< "$row"
 
-    if [[ "$state_installed" == false ]] && is_module_installed "$DEVICE_SERIAL" "$id"
+    if [[ "$state_installed" == false ]] && is_module_installed "$DEVICE_SERIAL" "$id" &&
+      ! is_module_marked_removed "$DEVICE_SERIAL" "$id"
     then
       MODULE_REMOVAL_PLAN_PENDING+=("$name"$'\t'"$id")
     fi

@@ -81,7 +81,8 @@ client installed, `apply` adds a generated module,
 
 Like any module, it takes effect after a reboot (`--reboot`). APatch 11
 and later only mount a module's `system/` files through a *metamodule*
-(such as meta-overlayfs); on a device with none, `apply` skips the module
+(such as [Magic Mount-rs](https://github.com/Tools-cx-app/meta-magic_mount-rs)
+or meta-overlayfs, declared under `modules:` like any other); on a device with none, `apply` skips the module
 with a warning, since it would change nothing. Afterwards
 `dumpsys package org.fdroid.fdroid` shows `SYSTEM`, `UPDATED_SYSTEM_APP`
 and `PRIVILEGED`.
