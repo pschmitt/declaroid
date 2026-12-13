@@ -45,9 +45,9 @@ a device. declaroid itself still reads YAML: Nix writes it.
     asset = "arm64\\.zip$";
   };
 
-  # APKs of `declaroid lock` for the bundle, and where `lock` writes them.
+  # APKs of `declaroid lock` for the bundle. `lock` writes them back to
+  # the same file in the checkout (`lockPath`, see below).
   lockFile = ./phone.lock.json;
-  lockPath = "/home/me/dotfiles/android/phone.lock.json";
 }
 ```
 
@@ -74,6 +74,8 @@ the default config and their APKs as the default bundle:
 programs.declaroid = {
   enable = true;
   configurations = inputs.self.declaroidConfigurations;
+  # The checkout, so `declaroid lock` writes the lock files there.
+  source = "${config.home.homeDirectory}/dotfiles";
 };
 ```
 
@@ -93,7 +95,7 @@ types or a Nix-specific meaning:
 | `settings` | `clock` (`12h`/`24h`), `hostname`, `battery_percentage`, `charging_limit` (1 to 100 or `false`), `slow_charging`, `raw` (a list); other keys as in YAML |
 | `yamlImports` | Absolute paths of YAML fragments for declaroid's own `imports:`, read when declaroid runs (`imports` is the module system's) |
 | `lockFile` | A lock file whose APKs go into the bundle |
-| `lockPath` | Where `declaroid lock` writes and `fetch` reads (YAML `lock_file:`); by default next to the config, which for a generated config is in the read-only Nix store |
+| `lockPath` | Where `declaroid lock` writes and `fetch` reads (YAML `lock_file:`). By default `lockFile`'s path in its source tree (`android/phone.lock.json`), relative to the checkout: the Home Manager module resolves it against `programs.declaroid.source`. Without a `lockFile` (or `source`) the lock file goes next to the config, which for a generated config is the read-only Nix store |
 | `build.config`, `build.yaml`, `build.bundle`, `build.apks` | Read-only results |
 
 `apps` and `modules` also take a list of entries, as in YAML. Both become

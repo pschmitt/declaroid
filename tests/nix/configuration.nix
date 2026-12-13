@@ -74,6 +74,14 @@ let
   };
   inherit (phone.config.build) config;
 
+  lockPathFor =
+    module:
+    (self.lib.declaroidConfiguration {
+      inherit pkgs;
+      name = "lock";
+      modules = [ module ];
+    }).config.build.config.lock_file or null;
+
   fails =
     module:
     !(builtins.tryEval (
@@ -113,6 +121,20 @@ assert (lib.head config.apps).state.installed == false;
 assert map (m: m.id) config.modules == [ "magic_mount_rs" ];
 assert !(config ? yamlImports || config ? lockPath || config ? build);
 assert phone.config.build.apks == { "org.example.mine" = apk; };
+# lockPath defaults to lockFile's path in its source tree.
+assert
+  lockPathFor {
+    lockFile = builtins.toFile "x.json" "{}";
+  } == null;
+assert
+  lockPathFor {
+    lockFile = ./fixtures/play.lock.json;
+  } == (
+    let
+      m = builtins.match "${builtins.storeDir}/[^/]+/(.+)" (toString ./fixtures/play.lock.json);
+    in
+    if m != null then lib.head m else toString ./fixtures/play.lock.json
+  );
 # Typed options and conflicting definitions fail the evaluation.
 assert fails { settings.charging_limit = 150; };
 assert fails { settings.clock = "25h"; };

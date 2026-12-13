@@ -4202,7 +4202,8 @@ resolve_bundle_dir() {
 }
 
 # The lock file that belongs to CONFIG: its `lock_file:` if it has one (a
-# config generated into the read-only Nix store points it at a checkout),
+# config generated into the read-only Nix store points it at a checkout;
+# a relative one is relative to the config's directory),
 # else the same path with .lock.json instead of the YAML extension
 # (android/mp4.yaml -> android/mp4.lock.json).
 lock_file_for() {
@@ -4215,7 +4216,10 @@ lock_file_for() {
   if [[ -n "$lock_file" ]]
   then
     # shellcheck disable=SC2088 # a literal ~ to expand
-    printf '%s\n' "${lock_file/#\~/$HOME}"
+    lock_file="${lock_file/#\~/$HOME}"
+    # A relative lock_file: is relative to the config's directory.
+    [[ "$lock_file" == /* ]] || lock_file="$(dirname -- "$config")/${lock_file}"
+    printf '%s\n' "$lock_file"
     return 0
   fi
   printf '%s.lock.json\n' "${config%.y*ml}"

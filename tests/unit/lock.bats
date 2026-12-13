@@ -61,6 +61,13 @@ setup() {
   [ "$output" = "/home/me/checkout/phone.lock.json" ]
 }
 
+@test "lock_file_for: a relative lock_file: is relative to the config" {
+  printf 'lock_file: android/phone.lock.json\n' > "$BATS_TEST_TMPDIR/gen.yaml"
+  run lock_file_for "$BATS_TEST_TMPDIR/gen.yaml"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$BATS_TEST_TMPDIR/android/phone.lock.json" ]
+}
+
 @test "lock: pins github/url apps and gplay apps, skips unwanted apps" {
   run cmd_lock -c "$CONFIG"
   # com.example.broken cannot be resolved

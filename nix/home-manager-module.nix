@@ -18,6 +18,24 @@ let
   # device modules' config.
   devices = cfg.devices // lib.mapAttrs (_: configuration: configuration.config) cfg.configurations;
 
+  # A device's config as declaroid reads it, its relative `lock_file:`
+  # (relative to the source checkout) made absolute with `source`. Without
+  # `source` it would resolve next to the generated config in the Nix
+  # store, so it is left out and the lock file goes next to the config.
+  deviceConfig =
+    device:
+    let
+      inherit (device.build) config;
+      lockFile = config.lock_file or null;
+      relative = lockFile != null && !(lib.hasPrefix "/" lockFile || lib.hasPrefix "~" lockFile);
+    in
+    if !relative then
+      config
+    else if cfg.source != null then
+      config // { lock_file = "${cfg.source}/${lockFile}"; }
+    else
+      removeAttrs config [ "lock_file" ];
+
   # One directory: apps.yaml, a meta config over devices/<name>.yaml.
   # declaroid resolves configs: next to the real path of apps.yaml, which is
   # this directory.
@@ -35,7 +53,7 @@ let
     ''
     + lib.concatStrings (
       lib.mapAttrsToList (name: device: ''
-        cp ${yaml.generate "${name}.yaml" device.build.config} "$out/devices/${name}.yaml"
+        cp ${yaml.generate "${name}.yaml" (deviceConfig device)} "$out/devices/${name}.yaml"
       '') devices
     )
   );
@@ -69,6 +87,18 @@ in
         is a flake installable that `apply` builds when it runs: the APKs
         are then substituted (or fetched) only on the hosts that actually
         run `apply`, and only once per change.
+      '';
+    };
+
+    source = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = lib.literalExpression ''"''${config.home.homeDirectory}/dotfiles"'';
+      description = ''
+        Absolute path of the checkout the device configs come from. A
+        device's relative `lockPath` (by default its `lockFile`'s path in
+        the source tree) is resolved against it, so `declaroid lock` writes
+        the lock files into the checkout instead of the read-only store.
       '';
     };
 

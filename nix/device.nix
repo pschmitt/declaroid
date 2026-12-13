@@ -19,6 +19,25 @@ let
   # attribute sets merge key by key.
   freeform = types.attrsOf types.anything;
 
+  # Where `declaroid lock` should write FILE: its path inside its source
+  # tree when FILE is in the Nix store (a flake's ./android/x.lock.json is
+  # /nix/store/<hash>-source/android/x.lock.json), FILE itself outside the
+  # store, and nowhere (null) for a store file of its own.
+  lockPathOf =
+    file:
+    let
+      path = toString file;
+      inTree = builtins.match "${builtins.storeDir}/[^/]+/(.+)" path;
+    in
+    if file == null then
+      null
+    else if inTree != null then
+      lib.head inTree
+    else if lib.hasPrefix "${builtins.storeDir}/" path then
+      null
+    else
+      path;
+
   # A list of entries, or an attribute set keyed by `key`: lists from
   # several modules turn into one attribute set, so a device can change or
   # drop one entry that a shared module declares.
@@ -200,13 +219,20 @@ in
 
     lockPath = mkOption {
       type = types.nullOr types.str;
-      default = null;
-      example = "/home/me/nixos-config/android/phone.lock.json";
+      default = lockPathOf config.lockFile;
+      defaultText = lib.literalMD ''
+        `lockFile`'s path inside its source tree (`android/phone.lock.json`
+        for `./android/phone.lock.json` in a flake), or `lockFile` itself
+        when it is outside the Nix store
+      '';
+      example = "android/phone.lock.json";
       description = ''
-        Absolute path that `declaroid lock` writes and `fetch` reads
-        (`lock_file:`); by default the config's path with `.lock.json`,
-        which for a generated config is in the read-only Nix store. Usually
-        the checkout path of `lockFile`.
+        Where `declaroid lock` writes and `fetch` reads (`lock_file:`). A
+        relative path is relative to the source checkout: the Home Manager
+        module resolves it against `programs.declaroid.source`, and
+        declaroid itself against the config's directory. `null` puts the
+        lock file next to the config (`.lock.json`), which for a generated
+        config is the read-only Nix store.
       '';
     };
 
