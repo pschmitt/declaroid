@@ -172,7 +172,7 @@ YAML
   }
   run sync_settings "$config" device 0 1
   [ "$status" -eq 0 ]
-  [[ "$output" == *'Would update LineageOS battery percentage'* ]]
+  [[ "$output" == *'Would update LineageOS setting status_bar_show_battery_percent'* ]]
 }
 
 @test "battery shorthand falls back when Lineage provider is absent" {
@@ -198,4 +198,50 @@ YAML
   adb() { printf 'Permission denied\n'; }
   run sync_settings "$config" device 0 ""
   [ "$status" -ne 0 ]
+}
+
+@test "charging limit shorthand sets LineageOS charging control" {
+  printf 'settings:\n  charging_limit: 70\n' > "$config"
+  run normalize_settings "$config"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r 'map([.namespace, .key, .value] | join(" ")) | join(",")' <<< "$output")" = 'lineage charging_control_mode 3,lineage charging_control_charging_limit 70,lineage charging_control_enabled 1' ]
+  printf 'settings:\n  charging_limit: false\n' > "$config"
+  run normalize_settings "$config"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r 'map([.key, .value] | join(" ")) | join(",")' <<< "$output")" = 'charging_control_enabled 0' ]
+  for bad in 0 101 70.5 true '"80%"'
+  do
+    printf 'settings:\n  charging_limit: %s\n' "$bad" > "$config"
+    run normalize_settings "$config"
+    [ "$status" -ne 0 ]
+  done
+}
+
+@test "lineage settings only report the keys that differ" {
+  printf 'settings:\n  charging_limit: 80\n' > "$config"
+  # Called indirectly by sync_settings.
+  # shellcheck disable=SC2329
+  adb() {
+    case "$*" in
+      *"name='charging_control_mode'"*) printf 'Row: 0 _id=1, name=charging_control_mode, value=3\n' ;;
+      *"name='charging_control_charging_limit'"*) printf 'Row: 0 _id=2, name=charging_control_charging_limit, value=70\n' ;;
+      *"name='charging_control_enabled'"*) printf 'No result found.\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  run sync_settings "$config" device 0 1
+  [ "$status" -eq 0 ]
+  [[ "$output" != *'charging_control_mode'* ]]
+  [[ "$output" == *'Would update LineageOS setting charging_control_charging_limit'* ]]
+  [[ "$output" == *'Would update LineageOS setting charging_control_enabled'* ]]
+}
+
+@test "lineage settings are skipped with a warning without LineageOS" {
+  printf 'settings:\n  charging_limit: 80\n' > "$config"
+  # Called indirectly by sync_settings.
+  # shellcheck disable=SC2329
+  adb() { printf 'Error: Could not find provider: lineagesettings\n'; }
+  run sync_settings "$config" device 0 ""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Not a LineageOS device: skipping lineage.charging_control_enabled'* ]]
 }

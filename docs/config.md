@@ -11,12 +11,19 @@ settings:
   clock: 24h # or 12h
   hostname: mydevice01
   battery_percentage: true
+  charging_limit: 80 # or false
 ```
 
 `battery_percentage` enables the system's battery percentage display. It uses
 the LineageOS settings provider when available, selecting the inside-icon
 style; otherwise it uses Android's standard setting. Other Android versions
 and manufacturers control the placement and may display it beside the icon.
+
+`charging_limit` turns on LineageOS's charging control in its "Limit
+charging" mode and stops charging at that percentage (1 to 100; LineageOS
+may only offer some of that range in its own settings screen); `false`
+turns charging control off. It needs LineageOS on hardware that supports
+charging control; elsewhere `apply` warns and skips it.
 
 For other SettingsProvider values, use `raw:`:
 
@@ -33,7 +40,8 @@ The original list form remains supported. Imports merge by the underlying
 namespace and key, with the last entry winning, including across shorthand and
 raw forms. Within one map, raw entries take precedence over shorthands.
 
-Namespaces are `system`, `secure`, or `global`. Values are scalar strings,
+Namespaces are `system`, `secure`, `global`, or `lineage` (LineageOS's own
+`lineagesettings/system` provider, skipped with a warning on other ROMs). Values are scalar strings,
 numbers or booleans. Some settings require elevated permissions; add
 `root: true` to an entry to run it through `su` on a rooted device. A failed
 write fails `apply`. Android versions and vendors may ignore a setting or
