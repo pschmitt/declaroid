@@ -6233,7 +6233,7 @@ normalize_settings() {
     (if .settings == null then [] else .settings end) |
     if type == "array" then .
     elif type == "object" then
-      if (keys - ["clock", "hostname", "battery_percentage", "charging_limit", "raw"] | length) != 0 then error("unknown settings shorthand") else . end |
+      if (keys - ["clock", "hostname", "battery_percentage", "charging_limit", "slow_charging", "raw"] | length) != 0 then error("unknown settings shorthand") else . end |
       (if has("clock") then
         if .clock == "24h" then [{namespace:"system", key:"time_12_24", value:"24"}]
         elif .clock == "12h" then [{namespace:"system", key:"time_12_24", value:"12"}]
@@ -6251,13 +6251,16 @@ normalize_settings() {
       else [] end) +
       (if has("charging_limit") then
         if .charging_limit == false then
-          [{namespace:"lineage", key:"charging_control_enabled", value:"0"}]
+          [{namespace:"auto", key:"charging_limit", value:"off"}]
         elif (.charging_limit | type) == "number" and .charging_limit == (.charging_limit | floor) and
           .charging_limit >= 1 and .charging_limit <= 100 then
-          [{namespace:"lineage", key:"charging_control_mode", value:"3"},
-           {namespace:"lineage", key:"charging_control_charging_limit", value:(.charging_limit | tostring)},
-           {namespace:"lineage", key:"charging_control_enabled", value:"1"}]
+          [{namespace:"auto", key:"charging_limit", value:(.charging_limit | tostring)}]
         else error("settings.charging_limit must be a percentage (1-100) or false") end
+      else [] end) +
+      (if has("slow_charging") then
+        if (.slow_charging | type) == "boolean" then
+          [{namespace:"auto", key:"slow_charging", value:(if .slow_charging then "1" else "0" end)}]
+        else error("settings.slow_charging must be true or false") end
       else [] end) +
       (if has("raw") then .raw | if type == "array" then . else error("settings.raw must be a list") end else [] end)
     else error("settings must be a map or list") end'
@@ -6298,6 +6301,91 @@ sync_lineage_setting() {
   log_ok "Updated LineageOS setting $key"
 }
 
+# Reads, writes and checks one SettingsProvider value without root, for the
+# vendor keys the shorthands below resolve to. Never logs the value.
+sync_plain_setting() {
+  local device="$1" user="$2" namespace="$3" key="$4" value="$5" dry_run="$6" current
+  current="$(adb -s "$device" shell "settings --user '$user' get '$namespace' '$key'" </dev/null | tr -d '\r')" || { log_error "Cannot read $namespace.$key"; return 1; }
+  [[ "$current" == "$value" ]] && return 0
+  if [[ -n "$dry_run" ]]
+  then
+    log_step "Would update Android setting $namespace.$key"
+    return 0
+  fi
+  adb -s "$device" shell "settings --user '$user' put '$namespace' '$key' '$value'" </dev/null >/dev/null || { log_error "Cannot write $namespace.$key"; return 1; }
+  current="$(adb -s "$device" shell "settings --user '$user' get '$namespace' '$key'" </dev/null | tr -d '\r')" || return 1
+  if [[ "$current" != "$value" ]]
+  then
+    log_error "Android setting $namespace.$key did not retain the requested value"
+    return 1
+  fi
+  log_ok "Updated Android setting $namespace.$key"
+}
+
+# True if the device knows the SettingsProvider key at all (vendor keys
+# read as "null" on devices that lack them).
+has_setting() {
+  local device="$1" user="$2" namespace="$3" key="$4" current
+  current="$(adb -s "$device" shell "settings --user '$user' get '$namespace' '$key'" </dev/null | tr -d '\r')" || return 1
+  [[ -n "$current" && "$current" != null ]]
+}
+
+# settings.charging_limit: a percentage, or "off". Uses whichever battery
+# protection the device has: LineageOS charging control (any percentage),
+# Asus's charging limit (80, 90 or 100) or the Pixel's "Limit to 80 %"
+# charging optimization. Anything else gets a warning and is skipped.
+sync_charging_limit() {
+  local device="$1" user="$2" value="$3" dry_run="$4" lineage_rc=0
+  if [[ "$value" == off ]]
+  then
+    sync_lineage_setting "$device" "$user" charging_control_enabled 0 "$dry_run" || lineage_rc=$?
+  else
+    sync_lineage_setting "$device" "$user" charging_control_mode 3 "$dry_run" &&
+      sync_lineage_setting "$device" "$user" charging_control_charging_limit "$value" "$dry_run" &&
+      sync_lineage_setting "$device" "$user" charging_control_enabled 1 "$dry_run" || lineage_rc=$?
+  fi
+  [[ "$lineage_rc" != 2 ]] && return "$lineage_rc"
+
+  if has_setting "$device" "$user" global asus_batteryfulllevel
+  then
+    [[ "$value" == off ]] && value=100
+    if [[ ! "$value" =~ ^(80|90|100)$ ]]
+    then
+      log_error "Asus devices only offer a charging limit of 80, 90 or 100 %"
+      return 1
+    fi
+    sync_plain_setting "$device" "$user" global asus_batteryfulllevel "$value" "$dry_run"
+  elif has_setting "$device" "$user" secure charge_optimization_mode
+  then
+    case "$value" in
+      80)
+        sync_plain_setting "$device" "$user" secure adaptive_charging_enabled 0 "$dry_run" &&
+          sync_plain_setting "$device" "$user" secure charge_optimization_mode 1 "$dry_run"
+        ;;
+      off | 100)
+        sync_plain_setting "$device" "$user" secure charge_optimization_mode 0 "$dry_run"
+        ;;
+      *)
+        log_error "Pixel devices only offer a charging limit of 80 %"
+        return 1
+        ;;
+    esac
+  else
+    log_warn "No known charging limit on this device: skipping settings.charging_limit"
+  fi
+}
+
+# settings.slow_charging: Asus's "Steady charging". Elsewhere a warning.
+sync_slow_charging() {
+  local device="$1" user="$2" value="$3" dry_run="$4"
+  if has_setting "$device" "$user" global asus_steady_charging_on
+  then
+    sync_plain_setting "$device" "$user" global asus_steady_charging_on "$value" "$dry_run"
+  else
+    log_warn "No known slow charging setting on this device: skipping settings.slow_charging"
+  fi
+}
+
 # Converge Android SettingsProvider values for the active Android user.
 # Values are never logged: some SettingsProvider keys contain private data.
 sync_settings() {
@@ -6308,7 +6396,7 @@ sync_settings() {
     type == "array" and all(.[ ];
       type == "object" and
       ((.namespace | IN("system", "secure", "global", "lineage")) or
-        (.namespace == "auto" and (.key == "hostname" or .key == "battery_percentage"))) and
+        (.namespace == "auto" and (.key | IN("hostname", "battery_percentage", "charging_limit", "slow_charging")))) and
       (.key | type == "string" and test("^[A-Za-z0-9_.-]+$")) and
       (.value | (type == "string" or type == "number" or type == "boolean") and
         (tostring | explode | all(.[]; . >= 32 and . != 127))) and
@@ -6342,6 +6430,19 @@ sync_settings() {
       fi
       namespace=system
       key=status_bar_show_battery_percent
+    fi
+    if [[ "$namespace" == auto && ( "$key" == charging_limit || "$key" == slow_charging ) ]]
+    then
+      if [[ "$root" != false ]] ||
+        { [[ "$key" == charging_limit ]] && ! [[ "$value" == off || ( "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le 100 ) ]]; } ||
+        { [[ "$key" == slow_charging ]] && [[ ! "$value" =~ ^[01]$ ]]; }
+      then
+        log_error "Invalid $key setting"
+        rc=1
+        continue
+      fi
+      "sync_$key" "$device" "$user" "$value" "$dry_run" || rc=1
+      continue
     fi
     if [[ "$namespace" == lineage ]]
     then

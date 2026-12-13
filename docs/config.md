@@ -12,6 +12,7 @@ settings:
   hostname: mydevice01
   battery_percentage: true
   charging_limit: 80 # or false
+  slow_charging: true
 ```
 
 `battery_percentage` enables the system's battery percentage display. It uses
@@ -19,11 +20,19 @@ the LineageOS settings provider when available, selecting the inside-icon
 style; otherwise it uses Android's standard setting. Other Android versions
 and manufacturers control the placement and may display it beside the icon.
 
-`charging_limit` turns on LineageOS's charging control in its "Limit
-charging" mode and stops charging at that percentage (1 to 100; LineageOS
-may only offer some of that range in its own settings screen); `false`
-turns charging control off. It needs LineageOS on hardware that supports
-charging control; elsewhere `apply` warns and skips it.
+`charging_limit` stops charging at that percentage, with whatever battery
+protection the device has:
+
+- LineageOS: charging control in its "Limit charging" mode, any percentage
+  from 1 to 100 (LineageOS's own screen may offer less of that range).
+- Asus: the Battery care charging limit, 80, 90 or 100.
+- Pixel: charging optimization's "Limit to 80 %", so only 80.
+
+`false` turns the limit off. A percentage the device does not offer fails
+`apply`; a device with none of these warns and is skipped.
+
+`slow_charging` turns Asus's "Steady charging" on or off; other devices warn
+and skip it.
 
 For other SettingsProvider values, use `raw:`:
 

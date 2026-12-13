@@ -200,24 +200,27 @@ YAML
   [ "$status" -ne 0 ]
 }
 
-@test "charging limit shorthand sets LineageOS charging control" {
-  printf 'settings:\n  charging_limit: 70\n' > "$config"
+@test "charging and slow charging shorthands normalize to auto entries" {
+  printf 'settings:\n  charging_limit: 70\n  slow_charging: true\n' > "$config"
   run normalize_settings "$config"
   [ "$status" -eq 0 ]
-  [ "$(jq -r 'map([.namespace, .key, .value] | join(" ")) | join(",")' <<< "$output")" = 'lineage charging_control_mode 3,lineage charging_control_charging_limit 70,lineage charging_control_enabled 1' ]
+  [ "$(jq -r 'map([.namespace, .key, .value] | join(" ")) | join(",")' <<< "$output")" = 'auto charging_limit 70,auto slow_charging 1' ]
   printf 'settings:\n  charging_limit: false\n' > "$config"
   run normalize_settings "$config"
   [ "$status" -eq 0 ]
-  [ "$(jq -r 'map([.key, .value] | join(" ")) | join(",")' <<< "$output")" = 'charging_control_enabled 0' ]
+  [ "$(jq -r '.[0].value' <<< "$output")" = off ]
   for bad in 0 101 70.5 true '"80%"'
   do
     printf 'settings:\n  charging_limit: %s\n' "$bad" > "$config"
     run normalize_settings "$config"
     [ "$status" -ne 0 ]
   done
+  printf 'settings:\n  slow_charging: 1\n' > "$config"
+  run normalize_settings "$config"
+  [ "$status" -ne 0 ]
 }
 
-@test "lineage settings only report the keys that differ" {
+@test "charging limit on LineageOS only reports the keys that differ" {
   printf 'settings:\n  charging_limit: 80\n' > "$config"
   # Called indirectly by sync_settings.
   # shellcheck disable=SC2329
@@ -236,12 +239,62 @@ YAML
   [[ "$output" == *'Would update LineageOS setting charging_control_enabled'* ]]
 }
 
-@test "lineage settings are skipped with a warning without LineageOS" {
-  printf 'settings:\n  charging_limit: 80\n' > "$config"
+@test "charging limit on Asus uses its 80/90/100 setting" {
   # Called indirectly by sync_settings.
   # shellcheck disable=SC2329
-  adb() { printf 'Error: Could not find provider: lineagesettings\n'; }
+  adb() {
+    case "$*" in
+      *'content query'*) printf 'Error: Could not find provider: lineagesettings\n' ;;
+      *"get 'global' 'asus_batteryfulllevel'"*) printf '100\n' ;;
+      *"get 'global' 'asus_steady_charging_on'"*) printf '1\n' ;;
+      *' get '*) printf 'null\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  printf 'settings:\n  charging_limit: 80\n  slow_charging: true\n' > "$config"
+  run sync_settings "$config" device 0 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Would update Android setting global.asus_batteryfulllevel'* ]]
+  [[ "$output" != *'asus_steady_charging_on'* ]]
+  printf 'settings:\n  charging_limit: 70\n' > "$config"
+  run sync_settings "$config" device 0 1
+  [ "$status" -ne 0 ]
+}
+
+@test "charging limit on a Pixel uses charge optimization" {
+  # Called indirectly by sync_settings.
+  # shellcheck disable=SC2329
+  adb() {
+    case "$*" in
+      *'content query'*) printf 'Error: Could not find provider: lineagesettings\n' ;;
+      *"get 'secure' 'charge_optimization_mode'"*) printf '0\n' ;;
+      *"get 'secure' 'adaptive_charging_enabled'"*) printf '1\n' ;;
+      *' get '*) printf 'null\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  printf 'settings:\n  charging_limit: 80\n' > "$config"
+  run sync_settings "$config" device 0 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Would update Android setting secure.adaptive_charging_enabled'* ]]
+  printf 'settings:\n  charging_limit: 90\n' > "$config"
+  run sync_settings "$config" device 0 1
+  [ "$status" -ne 0 ]
+}
+
+@test "charging settings are skipped with a warning on other devices" {
+  printf 'settings:\n  charging_limit: 80\n  slow_charging: true\n' > "$config"
+  # Called indirectly by sync_settings.
+  # shellcheck disable=SC2329
+  adb() {
+    case "$*" in
+      *'content query'*) printf 'Error: Could not find provider: lineagesettings\n' ;;
+      *' get '*) printf 'null\n' ;;
+      *) return 1 ;;
+    esac
+  }
   run sync_settings "$config" device 0 ""
   [ "$status" -eq 0 ]
-  [[ "$output" == *'Not a LineageOS device: skipping lineage.charging_control_enabled'* ]]
+  [[ "$output" == *'No known charging limit on this device'* ]]
+  [[ "$output" == *'No known slow charging setting on this device'* ]]
 }
