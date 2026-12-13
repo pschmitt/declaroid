@@ -20,7 +20,7 @@ $ declaroid COMMAND [OPTIONS]
 | `devices`, `list` | List connected adb devices (serial, model, codename, connection) |
 | `clear-cache [PKG...]` | Remove cached APK downloads, all of them or just the given package(s) |
 | `generate-config`, `dump` | Print a YAML config seeded from what's installed on a device |
-| `to-nix [--fragment] [FILE]` | Print a YAML config (FILE or `-c`) as a Nix module for `lib.declaroidConfiguration`; `--fragment` for a shared file that others import (see [Device configs in Nix](nix-configurations.md#converting-yaml)) |
+| `to-nix [--fragment] [FILE]` | Print a YAML config (FILE or `-c`), comments included, as a Nix module for `lib.declaroidConfiguration`; `--fragment` for a shared file that others import (see [Device configs in Nix](nix-configurations.md#converting-yaml)) |
 
 ## Options
 

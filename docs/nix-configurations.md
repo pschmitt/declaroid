@@ -121,7 +121,7 @@ instead of declaroid's YAML `imports:` rules:
 `.nix`. With `--fragment` (for a shared file that devices import), the keys
 that cascade from an import (`store`, `enforce`, `grant_permissions`,
 `gplay_backend`, `abi`, `obtainium_auto_track`) become `lib.mkDefault`.
-Comments are lost. A meta config (`configs:`) has no module; the Home
+Comments stay next to their values. A meta config (`configs:`) has no module; the Home
 Manager module writes one.
 
 ```sh

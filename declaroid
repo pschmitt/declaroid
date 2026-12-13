@@ -10209,7 +10209,8 @@ cmd_generate_config() {
 # imports), imports: become module imports of the same paths with .nix, and
 # with $fragment the scalars that cascade from an import (store, enforce,
 # ...) are lib.mkDefault, so the importing module's own value wins as it
-# does in YAML.
+# does in YAML. $comments holds the YAML's comments by node path (see
+# cmd_to_nix); they are kept as Nix comments next to the same values.
 # shellcheck disable=SC2016 # a jq program, not shell
 TO_NIX_JQ='
 def nixstr:
@@ -10219,23 +10220,62 @@ def nixkey:
   if test("^[A-Za-z_][A-Za-z0-9_\u0027-]*$")
      and (IN("if", "then", "else", "let", "in", "with", "rec", "inherit", "assert", "or") | not)
   then . else nixstr end;
-def nix($ind):
+def hidden: startswith("__declaroid_");
+def comment($p): $comments[$p | map(tostring) | join("\u0001")] // {};
+# Attaches the comments to the tree: an object gets those of its keys in
+# __declaroid_meta, a list item those of itself in __declaroid_self (a
+# scalar item is wrapped for that).
+def annotate($p):
   if type == "object" then
-    if length == 0 then "{ }"
-    else "{\n" + ([to_entries[] | $ind + "  " + (.key | nixkey) + " = " + (.value | nix($ind + "  ")) + ";\n"] | join("")) + $ind + "}"
-    end
+    (to_entries | map(.key as $k | .value |= annotate($p + [$k])) | from_entries)
+    + {__declaroid_meta: (keys | map({key: ., value: comment($p + [.])}) | from_entries)}
+  elif type == "array" then
+    [to_entries[] | .key as $i | comment($p + [$i]) as $c | .value | annotate($p + [$i])
+     | if type == "object" then . + {__declaroid_self: $c}
+       elif ($c | length) > 0 then {__declaroid_value: ., __declaroid_self: $c}
+       else . end]
+  else . end;
+def lines($ind; $text):
+  if $text == null or $text == "" then ""
+  else $text | split("\n") | map($ind + ("# " + . | rtrimstr(" ")) + "\n") | join("")
+  end;
+def before($ind; $c): lines($ind; $c.kh) + lines($ind; $c.h);
+def after($ind; $c): lines($ind; $c.kf) + lines($ind; $c.f);
+def trailing($c): [$c.kl, $c.l] | map(select(. != null and . != "")) | if length > 0 then " # " + join(" ") else "" end;
+def nix($ind):
+  if type == "object" and has("__declaroid_value") then .__declaroid_value | nix($ind)
+  elif type == "object" then
+    (.__declaroid_meta // {}) as $meta
+    | [to_entries[] | select(.key | hidden | not)] as $entries
+    | if ($entries | length) == 0 then "{ }"
+      else "{\n"
+        + ($entries | map(($meta[.key] // {}) as $c
+            | before($ind + "  "; $c)
+              + $ind + "  " + (.key | nixkey) + " = " + (.value | nix($ind + "  ")) + ";" + trailing($c) + "\n"
+              + after($ind + "  "; $c)) | join(""))
+        + $ind + "}"
+      end
   elif type == "array" then
     if length == 0 then "[ ]"
-    else "[\n" + ([.[] | $ind + "  " + nix($ind + "  ") + "\n"] | join("")) + $ind + "]"
+    else "[\n"
+      + (map((.__declaroid_self? // {}) as $c
+          | before($ind + "  "; $c)
+            + $ind + "  " + (if type == "object" then del(.__declaroid_self) else . end | nix($ind + "  ")) + trailing($c) + "\n"
+            + after($ind + "  "; $c)) | join(""))
+      + $ind + "]"
     end
   elif type == "string" then nixstr
   elif type == "null" then "null"
   else tostring
   end;
+# A list of entries as an object keyed by $k; the entries comments move to
+# their key.
 def keyed($k):
-  map(if has($k) then {key: .[$k], value: del(.[$k])}
-      else error("an entry without \($k): \(tojson)") end)
-  | from_entries;
+  reduce .[] as $e ({__declaroid_meta: {}};
+    if ($e | type) == "object" and ($e | has($k)) then
+      .[$e[$k]] = ($e | del(.[$k], .__declaroid_self))
+      | .__declaroid_meta[$e[$k]] = ($e.__declaroid_self // {})
+    else error("an entry without \($k): \($e | del(.__declaroid_meta, .__declaroid_self) | tojson)") end);
 def nixpath:
   sub("\\.ya?ml$"; ".nix")
   | if test("^[A-Za-z0-9._/+-]+$") | not then error("cannot write \(.) as a Nix path")
@@ -10244,24 +10284,40 @@ def nixpath:
     end;
 ["enforce", "grant_permissions", "store", "gplay_backend", "abi", "obtainium_auto_track"] as $cascading
 | if has("configs") then error("a meta config (configs:) has no Nix module; convert each device config") else . end
+| comment([]) as $top
+| annotate([])
+# (An apps: of only comments is null.)
+| if has("apps") and (.apps | type) == "null" then .apps = [] else . end
+| if has("modules") and (.modules | type) == "null" then .modules = [] else . end
 | if (.apps | type) == "array" then .apps |= keyed("pkg") else . end
 | if (.modules | type) == "array" then .modules |= keyed("id") else . end
+| .__declaroid_meta as $meta
 | ($fragment != "" and any(keys[]; IN($cascading[]))) as $lib
-| (if $lib then "{ lib, ... }:\n" else "{ ... }:\n" end)
+| lines(""; $top.h)
+  + (if $lib then "{ lib, ... }:\n" else "_:\n" end)
   + "{\n"
-  + ([to_entries[]
-      | if .key == "imports" then
-          "  imports = [\n" + ([.value[] | "    " + nixpath + "\n"] | join("")) + "  ];\n"
-        elif $fragment != "" and (.key | IN($cascading[])) then
-          "  \(.key | nixkey) = lib.mkDefault \(.value | nix("  "));\n"
-        else
-          "  \(.key | nixkey) = \(.value | nix("  "));\n"
-        end]
+  + ([to_entries[] | select(.key | hidden | not)
+      | ($meta[.key] // {}) as $c
+      | before("  "; $c)
+        + (if .key == "imports" then
+            "  imports = [\n"
+            + ([.value[] | (.__declaroid_self? // {}) as $ic
+                | before("    "; $ic)
+                  + "    " + (if type == "object" then .__declaroid_value else . end | nixpath) + trailing($ic) + "\n"
+                  + after("    "; $ic)] | join(""))
+            + "  ];" + trailing($c) + "\n"
+          elif $fragment != "" and (.key | IN($cascading[])) then
+            "  \(.key | nixkey) = lib.mkDefault \(.value | nix("  "));" + trailing($c) + "\n"
+          else
+            "  \(.key | nixkey) = \(.value | nix("  "));" + trailing($c) + "\n"
+          end)
+        + after("  "; $c)]
      | join(""))
   + "}"
+  + (lines(""; $top.f) | if . != "" then "\n" + . | rtrimstr("\n") else . end)
 '
 
-# Prints a YAML config as a Nix module (see TO_NIX_JQ). Comments are lost.
+# Prints a YAML config as a Nix module (see TO_NIX_JQ), with its comments.
 cmd_to_nix() {
   local config="$DEFAULT_CONFIG"
   local fragment=""
@@ -10305,8 +10361,25 @@ cmd_to_nix() {
     return 2
   fi
 
-  printf '# Converted from %s by declaroid to-nix.\n' "$(basename "$config")"
-  yq -o json '.' "$config" | jq -r --arg fragment "$fragment" "$TO_NIX_JQ"
+  # Every comment of the YAML, by the path of its node (\u0001-joined):
+  # above (h), after (l) and below (f) a value, and the same of its key.
+  local comments
+  # (Two queries: `key` of the root is nothing, which would drop its entry.)
+  comments="$({
+    yq -o json -I0 '[.. | {"p": path, "h": head_comment, "l": line_comment, "f": foot_comment}]' "$config"
+    yq -o json -I0 '[.. | select(path | length > 0)
+      | {"p": path, "kh": (key | head_comment), "kl": (key | line_comment), "kf": (key | foot_comment)}]' "$config"
+  } | jq -cs '
+    add
+    | map({key: (.p | map(tostring) | join("\u0001")),
+           value: (del(.p) | with_entries(select(.value != "")))}
+          | select(.value | length > 0))
+    | group_by(.key)
+    | map({key: .[0].key, value: (map(.value) | add)})
+    | from_entries
+  ')" || return 1
+
+  yq -o json '.' "$config" | jq -r --arg fragment "$fragment" --argjson comments "$comments" "$TO_NIX_JQ"
 }
 
 main() {
