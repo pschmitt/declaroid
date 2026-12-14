@@ -39,7 +39,7 @@ let
       source = "github";
       repo = "Dr-TSNG/ZygiskNext";
     };
-    root.superuser = [ "com.example.terminal" ];
+    root.grants = [ "com.example.terminal" ];
   };
 
   device = {
@@ -50,7 +50,7 @@ let
     yamlImports = [ "/home/me/android/imports/base.yaml" ];
     lockPath = "/home/me/android/phone.lock.json";
     root.framework = "apatch";
-    root.superuser = [ "com.example.automation" ];
+    root.grants = [ "com.example.automation" ];
     apps = {
       "com.example.bank".state.installed = false;
       "com.example.dropped".enable = false;
@@ -113,7 +113,7 @@ assert
   };
 assert config.root.framework == "apatch";
 assert
-  lib.sort lib.lessThan config.root.superuser == [
+  lib.sort lib.lessThan config.root.grants == [
     "com.example.automation"
     "com.example.terminal"
   ];

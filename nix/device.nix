@@ -181,8 +181,8 @@ in
             "apatch"
             "magisk"
           ]) "The root framework (auto-detected when unset).";
-          superuser = nullOr (types.listOf types.str) ''
-            Package ids that get su: declaroid's `root.superuser`. `apply`
+          grants = nullOr (types.listOf types.str) ''
+            Package ids that get su: declaroid's `root.grants`. `apply`
             grants it to the installed ones (Magisk at once, APatch after a
             reboot) and leaves other grants alone, unless `--enforce`
             revokes them (`[ ]` then revokes every grant). The lists of the

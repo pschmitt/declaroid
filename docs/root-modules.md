@@ -72,7 +72,7 @@ root:
                              # --root-framework overrides both of these, for a
                              # single invocation (also works with generate-config
                              # and apply).
-  superuser:               # optional; apps that get su (see "Superuser" below)
+  grants:               # optional; apps that get su (see "root.grants" below)
     - com.example.app
 modules:
   - id: <module id>       # matches the module's module.prop id= field
@@ -121,17 +121,17 @@ OK All modules processed successfully
 WRN 1 module(s) changed -- reboot the device(s) for changes to take effect
 ```
 
-## `root.superuser:` -- su grants for apps
+## `root.grants:` -- su grants for apps
 
 A rooted device only hands `su` to apps its root framework has granted.
-`root.superuser:` lists the package ids that must have it; `apply` grants it
+`root.grants:` lists the package ids that must have it; `apply` grants it
 to each installed one, after the apps themselves are installed (a package
 that is not installed yet is reported and skipped; the next `apply` picks it
 up):
 
 ```yaml
 root:
-  superuser:
+  grants:
     - com.example.terminal
     - com.example.automation
 ```

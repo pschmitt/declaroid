@@ -31,7 +31,7 @@ is not declared.
   properties, and devices are matched by model, codename or serial. See
   [Configuration](docs/config.md).
 - **Root modules and Xposed**: installs APatch/Magisk modules, grants su to
-  listed apps (`root.superuser`) and sets Vector/LSPosed module state and scope. See
+  listed apps (`root.grants`) and sets Vector/LSPosed module state and scope. See
   [Root modules and Xposed](docs/root-modules.md).
 - **Android settings**: declare settings such as the clock format and ADB
   authorization timeout. See [Configuration](docs/config.md#android-settings).

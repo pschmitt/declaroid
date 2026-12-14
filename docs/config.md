@@ -137,9 +137,9 @@ imports:
 instead: imports first, in listed order, then the file's own, so a device
 can override a single key of a shared `fdroid:`.
 
-`root.superuser:` is the one part of `root:` that merges: the lists of the
+`root.grants:` is the one part of `root:` that merges: the lists of the
 imports and of the file itself add up (see
-[Root modules](root-modules.md#rootsuperuser----su-grants-for-apps)).
+[Root modules](root-modules.md#rootgrants----su-grants-for-apps)).
 
 Every other top-level key (`device:`, `adb:`, `root:`, `profile:`) only
 ever comes from the file you actually pointed `--config`/`-c` at -- a

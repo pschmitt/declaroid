@@ -14,7 +14,7 @@ setup() {
 
   # Stand-ins for the adb-facing helpers (defined after load_declaroid, see
   # module_state.bats). Magisk's table is the file "policies" (uid policy).
-  superuser_pkg_uid() {
+  grants_pkg_uid() {
     case "$3" in
       com.example.a) printf '10001\n' ;;
       com.example.b) printf '10002\n' ;;
@@ -49,21 +49,21 @@ setup() {
   MODULES_CHANGED_COUNT=0
 }
 
-@test "resolve_config: root.superuser is the union of imports and config" {
+@test "resolve_config: root.grants is the union of imports and config" {
   cat > "$BATS_TEST_TMPDIR/base.yaml" <<'YAML'
 root:
-  superuser: [com.example.a, com.example.b]
+  grants: [com.example.a, com.example.b]
 YAML
   cat > "$BATS_TEST_TMPDIR/dev.yaml" <<YAML
 imports: [base.yaml]
 root:
   framework: magisk
-  superuser: [com.example.b, com.example.c]
+  grants: [com.example.b, com.example.c]
 YAML
 
   run resolve_config "$BATS_TEST_TMPDIR/dev.yaml"
   [ "$status" -eq 0 ]
-  run yq -r '.root.superuser | join(" ")' "$output"
+  run yq -r '.root.grants | join(" ")' "$output"
   [ "$output" = "com.example.a com.example.b com.example.c" ]
 }
 
@@ -92,50 +92,50 @@ YAML
   [ "${lines[1]}" = "a,0,1,1,0,u:r:magisk:s0" ]
 }
 
-@test "sync_superuser: Magisk grant is live, idempotent and leaves other grants alone" {
+@test "sync_grants: Magisk grant is live, idempotent and leaves other grants alone" {
   printf '10050 2\n' > "$BATS_TEST_TMPDIR/policies"
-  printf 'root:\n  superuser: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+  printf 'root:\n  grants: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
 
-  run sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" "" 1
+  run sync_grants "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" "" 1
   [ "$status" -eq 0 ]
   [ "$(grep -c '^10001 2$' "$BATS_TEST_TMPDIR/policies")" -eq 1 ]
   grep -q '^10050 2$' "$BATS_TEST_TMPDIR/policies"
 
-  sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" "" 1
+  sync_grants "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" "" 1
   [ "$(wc -l < "$BATS_TEST_TMPDIR/policies")" -eq 2 ]
   [ "$MODULES_CHANGED_COUNT" -eq 0 ]
 }
 
-@test "sync_superuser: --enforce revokes other Magisk grants" {
+@test "sync_grants: --enforce revokes other Magisk grants" {
   printf '10050 2\n10001 1\n' > "$BATS_TEST_TMPDIR/policies"
-  printf 'root:\n  superuser: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+  printf 'root:\n  grants: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
 
-  run sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" 1 1
+  run sync_grants "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" 1 1
   [ "$status" -eq 0 ]
   run ! grep -q '^10050 ' "$BATS_TEST_TMPDIR/policies"
   grep -q '^10001 2$' "$BATS_TEST_TMPDIR/policies"
 }
 
-@test "sync_superuser: --dry-run changes nothing" {
-  printf 'root:\n  superuser: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+@test "sync_grants: --dry-run changes nothing" {
+  printf 'root:\n  grants: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
 
-  run sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 1 "" 1
+  run sync_grants "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 1 "" 1
   [ "$status" -eq 0 ]
   [ ! -s "$BATS_TEST_TMPDIR/policies" ]
 }
 
-@test "sync_superuser: an app that is not installed is skipped" {
-  printf 'root:\n  superuser: [com.example.missing]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+@test "sync_grants: an app that is not installed is skipped" {
+  printf 'root:\n  grants: [com.example.missing]\n' > "$BATS_TEST_TMPDIR/c.yaml"
 
-  run sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" "" 1
+  run sync_grants "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" "" 1
   [ "$status" -eq 0 ]
   [ ! -s "$BATS_TEST_TMPDIR/policies" ]
 }
 
-@test "sync_superuser: KernelSU is reported and skipped" {
-  printf 'root:\n  superuser: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+@test "sync_grants: KernelSU is reported and skipped" {
+  printf 'root:\n  grants: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
 
-  run sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev kernelsu 0 "" "" 1
+  run sync_grants "$BATS_TEST_TMPDIR/c.yaml" dev kernelsu 0 "" "" 1
   [ "$status" -eq 0 ]
   [[ "$output" == *"KernelSU"* ]]
 }

@@ -400,7 +400,7 @@ ${C_BOLD}Config schema:${C_RESET}
     framework: apatch|magisk                   # optional; which one, if you already know (skips
                                                 # auto-detection). --root-framework overrides both
                                                 # of these for a single invocation.
-    superuser: [<package id>, ...]              # optional; apps that get su. "apply" grants it
+    grants: [<package id>, ...]              # optional; apps that get su. "apply" grants it
                                                 # (Magisk at once, APatch after a reboot), never
                                                 # touching other grants unless --enforce, which
                                                 # revokes them. A list in imports: is added to
@@ -5514,7 +5514,7 @@ collect_imports() {
 # value wins if set at all, else the last import that sets it) -- see the
 # scalar_key loop below. Every other top-level key (device/adb/root/profile)
 # is copied verbatim from $config, untouched -- imports never contribute
-# to those, except root.superuser, a list that adds up like fdroid: does.
+# to those, except root.grants, a list that adds up like fdroid: does.
 # Every caller (cmd_apply/cmd_uninstall/
 # cmd_diff/cmd_modules) reassigns its own local `config` to this function's
 # output right after its own config-file-exists check, so every existing
@@ -5602,17 +5602,17 @@ resolve_config() {
   fi
   rm -f "$fdroid_file"
 
-  # root.superuser: is one list, the union of the imports' and the config's
+  # root.grants: is one list, the union of the imports' and the config's
   # (first occurrence wins the position), so a shared import can grant su to
   # apps every device that imports it has.
-  local superuser_file
-  superuser_file="$(mktemp --suffix=.yaml)"
-  yq eval-all '[(.root.superuser // [])[]] | unique' "${IMPORT_FILES[@]}" "$config" > "$superuser_file"
-  if [[ "$(yq -r 'length > 0' "$superuser_file")" == true ]]
+  local grants_file
+  grants_file="$(mktemp --suffix=.yaml)"
+  yq eval-all '[(.root.grants // [])[]] | unique' "${IMPORT_FILES[@]}" "$config" > "$grants_file"
+  if [[ "$(yq -r 'length > 0' "$grants_file")" == true ]]
   then
-    DECLAROID_MERGED_FILE="$superuser_file" yq -i '.root.superuser = load(strenv(DECLAROID_MERGED_FILE))' "$resolved"
+    DECLAROID_MERGED_FILE="$grants_file" yq -i '.root.grants = load(strenv(DECLAROID_MERGED_FILE))' "$resolved"
   fi
-  rm -f "$superuser_file"
+  rm -f "$grants_file"
 
   # Normalize both forms before merging so either can override an import.
   local settings_file settings_json settings_input has_settings=""
@@ -6101,9 +6101,9 @@ sync_xposed_modules() {
   [[ $failures -eq 0 ]]
 }
 
-# --- root.superuser: su grants for apps ------------------------------------
+# --- root.grants: su grants for apps ------------------------------------
 #
-# `root.superuser:` lists the packages that get root (`su`) on the device.
+# `root.grants:` lists the packages that get root (`su`) on the device.
 # APatch keeps its grants in /data/adb/ap/package_config, a CSV (header
 # `pkg,exclude,allow,uid,to_uid,sctx`) that apd loads into the kernel at
 # boot; apd's own live sync needs the superkey, which declaroid does not
@@ -6116,19 +6116,19 @@ APATCH_PACKAGE_CONFIG=/data/adb/ap/package_config
 APATCH_SU_CONTEXT=u:r:magisk:s0
 MAGISK_POLICY_ALLOW=2
 
-# True when the config has a root.superuser key at all (an empty list counts:
+# True when the config has a root.grants key at all (an empty list counts:
 # together with --enforce it revokes every grant).
-superuser_configured() {
-  [[ "$(yq -r '.root.superuser != null' "$1")" == true ]]
+grants_configured() {
+  [[ "$(yq -r '.root.grants != null' "$1")" == true ]]
 }
 
 # The configured packages, one per line.
-superuser_pkgs() {
-  yq -r '(.root.superuser // [])[]' "$1"
+grants_pkgs() {
+  yq -r '(.root.grants // [])[]' "$1"
 }
 
 # Prints the uid of $pkg for $user (empty when it is not installed).
-superuser_pkg_uid() {
+grants_pkg_uid() {
   local device="$1"
   local user="$2"
   local pkg="$3"
@@ -6141,7 +6141,7 @@ superuser_pkg_uid() {
 # Prints which framework's grants declaroid can manage on $device: the one
 # resolve_root_framework finds, or "kernelsu" when only ksud is there.
 # Returns 1 when none applies.
-superuser_framework() {
+grants_framework() {
   local config="$1"
   local cli_framework="$2"
   local device="$3"
@@ -6164,7 +6164,7 @@ superuser_framework() {
 # Prints the su grants on $device, one row per entry: pkg, uid, allow (1/0),
 # joined with $ROW_SEP. Magisk keys its grants by uid only, so the package is
 # looked up from the installed ones ("-" when none has that uid anymore).
-superuser_current_rows() {
+grants_current_rows() {
   local device="$1"
   local framework="$2"
   local user="$3"
@@ -6279,13 +6279,13 @@ magisk_revoke_uid() {
   run_root_shell "$device" "magisk --sqlite 'DELETE FROM policies WHERE uid=$uid AND policy=$MAGISK_POLICY_ALLOW'" >/dev/null
 }
 
-# Converges `root.superuser:` on $device: every listed, installed package
+# Converges `root.grants:` on $device: every listed, installed package
 # gets su. Grants not in the list are left alone, unless $enforce is set,
 # which then revokes every other allowed grant. Idempotent: a package that
 # already has su (with its current uid) is not touched. A package that is not
 # installed is reported and skipped; the next apply picks it up. An APatch
 # change counts toward MODULES_CHANGED_COUNT: it applies after a reboot.
-sync_superuser() {
+sync_grants() {
   local config="$1"
   local device="$2"
   local framework="$3"
@@ -6294,24 +6294,24 @@ sync_superuser() {
   local enforce="$6"
   local assume_yes="$7"
 
-  superuser_configured "$config" || return 0
+  grants_configured "$config" || return 0
 
   case "$framework" in
     apatch|magisk)
       ;;
     kernelsu)
-      log_warn "KernelSU has no CLI to grant root (use its manager), skipping root.superuser on $device"
+      log_warn "KernelSU has no CLI to grant root (use its manager), skipping root.grants on $device"
       return 0
       ;;
     *)
-      log_ok "Root not enabled/detected on $device, skipping root.superuser"
+      log_ok "Root not enabled/detected on $device, skipping root.grants"
       return 0
       ;;
   esac
 
   if [[ -z "$(run_root_shell "$device" 'echo ok')" ]]
   then
-    log_error "Cannot get a root shell on $device for root.superuser"
+    log_error "Cannot get a root shell on $device for root.grants"
     return 1
   fi
 
@@ -6320,7 +6320,7 @@ sync_superuser() {
   local -A have_allow=() have_uid=() want_set=() to_grant=() already_ok=()
   local -a grant_order=() revoke_rows=()
 
-  mapfile -t current < <(superuser_current_rows "$device" "$framework" "$user")
+  mapfile -t current < <(grants_current_rows "$device" "$framework" "$user")
   for row in "${current[@]}"
   do
     [[ -z "$row" ]] && continue
@@ -6330,15 +6330,15 @@ sync_superuser() {
     have_uid["$pkg"]="$uid"
   done
 
-  mapfile -t wanted_pkgs < <(superuser_pkgs "$config")
+  mapfile -t wanted_pkgs < <(grants_pkgs "$config")
   for pkg in "${wanted_pkgs[@]}"
   do
     [[ -z "$pkg" ]] && continue
     want_set["$pkg"]=1
-    uid="$(superuser_pkg_uid "$device" "$user" "$pkg")"
+    uid="$(grants_pkg_uid "$device" "$user" "$pkg")"
     if [[ -z "$uid" ]]
     then
-      log_warn "$pkg is not installed on $device, skipping its root.superuser grant"
+      log_warn "$pkg is not installed on $device, skipping its root.grants grant"
       # A stale grant of it stays as it is, even under --enforce.
       [[ "${have_allow[$pkg]:-0}" == 1 ]] && already_ok["$pkg"]="${have_uid[$pkg]}"
       continue
@@ -6366,19 +6366,19 @@ sync_superuser() {
 
   if [[ ${#grant_order[@]} -eq 0 && ${#revoke_rows[@]} -eq 0 ]]
   then
-    log_ok "Superuser grants on $device are up to date (${#wanted_pkgs[@]} configured)"
+    log_ok "Root grants on $device are up to date (${#wanted_pkgs[@]} configured)"
     return 0
   fi
 
   for pkg in "${grant_order[@]}"
   do
-    log_step "Superuser: grant $pkg (uid ${to_grant[$pkg]}) on $device"
+    log_step "Root grant: $pkg (uid ${to_grant[$pkg]}) on $device"
     [[ -n "$dry_run" ]] && printf '  would grant su to %s\n' "$pkg"
   done
   for row in "${revoke_rows[@]}"
   do
     IFS="$ROW_SEP" read -r pkg uid allow <<< "$row"
-    log_step "Superuser: revoke $pkg (uid $uid) on $device"
+    log_step "Root revoke: $pkg (uid $uid) on $device"
     [[ -n "$dry_run" ]] && printf '  would revoke su from %s\n' "$pkg"
   done
   [[ -n "$dry_run" ]] && return 0
@@ -6432,7 +6432,7 @@ sync_superuser() {
   esac
 
   # Read it back.
-  mapfile -t current < <(superuser_current_rows "$device" "$framework" "$user")
+  mapfile -t current < <(grants_current_rows "$device" "$framework" "$user")
   have_allow=()
   have_uid=()
   for row in "${current[@]}"
@@ -6446,7 +6446,7 @@ sync_superuser() {
   do
     if [[ "${have_allow[$pkg]:-0}" == 1 && "${have_uid[$pkg]:-}" == "${to_grant[$pkg]}" ]]
     then
-      log_ok "Superuser granted to $pkg"
+      log_ok "Granted su to $pkg"
     else
       log_error "Failed to grant su to $pkg on $device"
       failures=$((failures + 1))
@@ -6460,7 +6460,7 @@ sync_superuser() {
       log_error "Failed to revoke su from $pkg on $device"
       failures=$((failures + 1))
     else
-      log_ok "Superuser revoked from $pkg"
+      log_ok "Revoked su from $pkg"
     fi
   done
 
@@ -7454,13 +7454,13 @@ cmd_apply() {
       fi
     fi
 
-    # root.superuser: su grants, after the apps are installed (an app has to
+    # root.grants: su grants, after the apps are installed (an app has to
     # exist to have a uid). Needs root, but not a module framework CLI.
-    if [[ -n "$proceed" ]] && superuser_configured "$device_config"
+    if [[ -n "$proceed" ]] && grants_configured "$device_config"
     then
       local su_framework=""
-      su_framework="$(superuser_framework "$device_config" "$cli_root_framework" "$DEVICE_SERIAL")" || su_framework=""
-      if ! sync_superuser "$device_config" "$DEVICE_SERIAL" "$su_framework" "$TARGET_USER" "$DRY_RUN" "$enforce" "$assume_yes"
+      su_framework="$(grants_framework "$device_config" "$cli_root_framework" "$DEVICE_SERIAL")" || su_framework=""
+      if ! sync_grants "$device_config" "$DEVICE_SERIAL" "$su_framework" "$TARGET_USER" "$DRY_RUN" "$enforce" "$assume_yes"
       then
         overall_rc=1
       fi
@@ -9215,10 +9215,10 @@ cmd_diff() {
 # state.installed:/state.disabled: convergence, `--enforce` removal of
 # unconfigured modules) -- see install_module_app/sync_module_disabled_state/
 # enforce_modules.
-# Read-only: the configured root.superuser packages against the su grants on
+# Read-only: the configured root.grants packages against the su grants on
 # the device, as a table (PACKAGE, UID, STATUS: granted, missing, not
 # installed; --full also lists the other grants as extra).
-show_superuser() {
+show_grants() {
   local config="$1"
   local device="$2"
   local framework="$3"
@@ -9228,7 +9228,7 @@ show_superuser() {
   local row pkg uid allow
   local -A have_allow=() have_uid=() want_set=()
 
-  mapfile -t current < <(superuser_current_rows "$device" "$framework" "$user")
+  mapfile -t current < <(grants_current_rows "$device" "$framework" "$user")
   for row in "${current[@]}"
   do
     [[ -z "$row" ]] && continue
@@ -9237,14 +9237,14 @@ show_superuser() {
     have_uid["$pkg"]="$uid"
   done
 
-  mapfile -t wanted_pkgs < <(superuser_pkgs "$config")
+  mapfile -t wanted_pkgs < <(grants_pkgs "$config")
   {
-    printf 'SUPERUSER\tUID\tSTATUS\n'
+    printf 'GRANT\tUID\tSTATUS\n'
     for pkg in "${wanted_pkgs[@]}"
     do
       [[ -z "$pkg" ]] && continue
       want_set["$pkg"]=1
-      uid="$(superuser_pkg_uid "$device" "$user" "$pkg")"
+      uid="$(grants_pkg_uid "$device" "$user" "$pkg")"
       if [[ -z "$uid" ]]
       then
         printf '%s\t-\tuninstalled\n' "$pkg"
@@ -9420,9 +9420,9 @@ cmd_modules() {
       } | sort -t $'\t' -k1,1 -f
     } | render_table | colorize_word installed "$C_GREEN" | colorize_word missing "$C_YELLOW" | colorize_word extra "$C_RED"
 
-    if superuser_configured "$device_config" || [[ -n "$full" ]]
+    if grants_configured "$device_config" || [[ -n "$full" ]]
     then
-      show_superuser "$device_config" "$DEVICE_SERIAL" "$framework" "$(resolve_target_user "$DEVICE_SERIAL")" "$full"
+      show_grants "$device_config" "$DEVICE_SERIAL" "$framework" "$(resolve_target_user "$DEVICE_SERIAL")" "$full"
     fi
 
     [[ "$device_config" != "$config" ]] && rm -f "$device_config"
