@@ -139,3 +139,46 @@ YAML
   [ "$status" -eq 0 ]
   [[ "$output" == *"KernelSU"* ]]
 }
+
+@test "sync_grants: APatch without a superkey asks for a reboot" {
+  run_root_shell() {
+    case "$2" in
+      "echo ok") printf 'ok\n' ;;
+      "cat /data/adb/ap/package_config") cat "$BATS_TEST_TMPDIR/package_config" ;;
+    esac
+  }
+  printf 'pkg,exclude,allow,uid,to_uid,sctx\n' > "$BATS_TEST_TMPDIR/package_config"
+  apatch_package_config_write() { printf '%s\n' "$2" > "$BATS_TEST_TMPDIR/package_config"; }
+  printf 'root:\n  grants: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+
+  run sync_grants "$BATS_TEST_TMPDIR/c.yaml" dev apatch 0 "" "" 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"reboot dev"* ]]
+  [[ "$output" == *"root.superkey_file"* ]]
+}
+
+@test "sync_grants: APatch with a superkey applies live and needs no reboot" {
+  run_root_shell() {
+    case "$2" in
+      "echo ok") printf 'ok\n' ;;
+      "cat /data/adb/ap/package_config") cat "$BATS_TEST_TMPDIR/package_config" ;;
+    esac
+  }
+  printf 'pkg,exclude,allow,uid,to_uid,sctx\n' > "$BATS_TEST_TMPDIR/package_config"
+  apatch_package_config_write() { printf '%s\n' "$2" > "$BATS_TEST_TMPDIR/package_config"; }
+  apatch_live_grant() { printf '%s\n' "$2"; }
+  printf 'root:\n  superkey_file: /key\n  grants: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+
+  run sync_grants "$BATS_TEST_TMPDIR/c.yaml" dev apatch 0 "" "" 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"live"* ]]
+  [[ "$output" != *"reboot dev"* ]]
+}
+
+@test "apatch_live_grant: no key file attempts nothing" {
+  run apatch_live_grant dev "10001" ""
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  run apatch_live_grant dev "10001" "$BATS_TEST_TMPDIR/missing"
+  [[ "$output" == *"not a readable"* ]]
+}

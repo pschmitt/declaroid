@@ -401,10 +401,13 @@ ${C_BOLD}Config schema:${C_RESET}
                                                 # auto-detection). --root-framework overrides both
                                                 # of these for a single invocation.
     grants: [<package id>, ...]              # optional; apps that get su. "apply" grants it
-                                                # (Magisk at once, APatch after a reboot), never
+                                                # (Magisk at once, APatch after a reboot unless superkey_file is set), never
                                                 # touching other grants unless --enforce, which
                                                 # revokes them. A list in imports: is added to
                                                 # this one. "modules" shows the state.
+    superkey_file: <path>                       # optional; APatch only: a file on this machine
+                                                # with the superkey, so that grants apply
+                                                # without a reboot (see docs/root-modules.md)
   modules:                                     # optional; root modules (APatch APModules and
                                                 # Magisk modules use the same on-disk format)
     - id: <module id>                          # matches the module's module.prop id= field
@@ -6262,6 +6265,79 @@ apatch_package_config_write() {
   [[ "$(run_root_shell "$device" "cat '$remote_tmp' > '$APATCH_PACKAGE_CONFIG' && echo ok; rm -f '$remote_tmp'")" == ok ]]
 }
 
+# Makes APatch load the grants of package_config without a reboot, and prints
+# the uids of $2 (space-separated) that can run su afterwards. $3 is the path
+# (on this machine) of a file holding the APatch superkey; without a readable
+# one nothing is attempted. apd loads package_config into the kernel when its
+# uid listener starts with the superkey (`apd -s KEY uid-listener`; the
+# listener that runs since boot has no key and does not), so a short-lived
+# listener is started here (only when a uid cannot run su yet) and stopped
+# with SIGTERM, which is when apd loads the grants (a running listener does
+# not); the uids are probed afterwards. The key never reaches this
+# script's output or the host's command line: it goes over adb's stdin into
+# a 0600 file that the root script deletes right after starting apd. apd
+# only takes the key as an argument (no stdin, no environment), so it is in
+# apd's argument list, readable by root only, for the seconds it runs, and
+# nowhere else; the files are removed in any case. Only grants apply live: a
+# revocation (allow=0) stays in the kernel until a reboot. A uid probe is
+# `su` run as that uid, through APatch's own busybox.
+apatch_live_grant() {
+  local device="$1"
+  local uids="$2"
+  local keyfile="$3"
+  local remote_key remote_script script
+
+  [[ -n "$keyfile" ]] || return 0
+  if [[ ! -r "$keyfile" || ! -s "$keyfile" ]]
+  then
+    log_warn "root.superkey_file $keyfile is not a readable, non-empty file"
+    return 0
+  fi
+
+  remote_key="/data/local/tmp/.declaroid-key.$$"
+  remote_script="/data/local/tmp/.declaroid-live.$$.sh"
+  script="$(mktemp)"
+  cat > "$script" <<'SCRIPT'
+key="$1"
+shift
+probe() {
+  [ "$(/data/adb/ap/bin/busybox setuidgid "$1" su -c 'echo ok' 2>/dev/null)" = ok ]
+}
+pending=
+for u in "$@"
+do
+  probe "$u" || pending=1
+done
+if [ -n "$pending" ]
+then
+  /data/adb/ap/bin/apd -s "$(cat "$key")" uid-listener >/dev/null 2>&1 &
+  pid=$!
+  rm -f "$key"
+  sleep 3
+  kill "$pid" 2>/dev/null
+  for t in 1 2 3 4 5
+  do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  kill -9 "$pid" 2>/dev/null
+fi
+for u in "$@"
+do
+  probe "$u" && echo "$u"
+done
+SCRIPT
+
+  if adb -s "$device" push "$script" "$remote_script" </dev/null >/dev/null 2>&1 \
+    && adb -s "$device" shell "su -c 'umask 077; cat > $remote_key'" < "$keyfile" >/dev/null 2>&1
+  then
+    # shellcheck disable=SC2086 # the uids are plain numbers
+    run_root_shell "$device" "sh $remote_script $remote_key $uids" 40
+  fi
+  rm -f "$script"
+  run_root_shell "$device" "rm -f $remote_key $remote_script" >/dev/null
+}
+
 # Grants one app su through Magisk's policy database, keeping the logging and
 # notification settings of an existing row.
 magisk_grant_uid() {
@@ -6319,6 +6395,9 @@ sync_grants() {
   local row pkg uid allow cur_uid cur_allow wanted_args="" failures=0
   local -A have_allow=() have_uid=() want_set=() to_grant=() already_ok=()
   local -a grant_order=() revoke_rows=()
+  local reboot_needed="" live_pending="" superkey_file
+  superkey_file="$(yq -r '.root.superkey_file // ""' "$config")"
+  superkey_file="${superkey_file/#\~\//$HOME/}"
 
   mapfile -t current < <(grants_current_rows "$device" "$framework" "$user")
   for row in "${current[@]}"
@@ -6362,6 +6441,30 @@ sync_grants() {
       IFS="$ROW_SEP" read -r pkg uid allow <<< "$row"
       [[ "$allow" == 1 && -z "${want_set[$pkg]:-}" ]] && revoke_rows+=("$row")
     done
+  fi
+
+  # APatch with a superkey: a grant that is in package_config may still be
+  # missing in the kernel (an earlier run without the key, or a failed live
+  # attempt), so those are checked and loaded too.
+  local -a kernel_pending=()
+  if [[ "$framework" == apatch && -n "$superkey_file" && -z "$dry_run" && ${#already_ok[@]} -gt 0 ]]
+  then
+    local ok_args="" ok_live=" "
+    for pkg in "${!already_ok[@]}"
+    do
+      ok_args+="${ok_args:+ }${already_ok[$pkg]}"
+    done
+    ok_live+="$(apatch_live_grant "$device" "$ok_args" "$superkey_file" | tr '\n' ' ')"
+    for pkg in "${!already_ok[@]}"
+    do
+      [[ "$ok_live" == *" ${already_ok[$pkg]} "* ]] || kernel_pending+=("$pkg")
+    done
+    if [[ ${#kernel_pending[@]} -gt 0 && ${#grant_order[@]} -eq 0 && ${#revoke_rows[@]} -eq 0 ]]
+    then
+      log_warn "${kernel_pending[*]}: in package_config but not live in the kernel on $device, reboot it"
+      MODULES_CHANGED_COUNT=$((MODULES_CHANGED_COUNT + 1))
+      return 0
+    fi
   fi
 
   if [[ ${#grant_order[@]} -eq 0 && ${#revoke_rows[@]} -eq 0 ]]
@@ -6417,6 +6520,25 @@ sync_grants() {
         log_error "Failed to write $APATCH_PACKAGE_CONFIG on $device"
         return 1
       fi
+      # A revocation only takes effect after a reboot.
+      [[ ${#revoke_rows[@]} -gt 0 ]] && reboot_needed=1
+      if [[ ${#grant_order[@]} -gt 0 ]]
+      then
+        local live_uids=" " live_args=""
+        for pkg in "${grant_order[@]}"
+        do
+          live_args+="${live_args:+ }${to_grant[$pkg]}"
+        done
+        live_uids+="$(apatch_live_grant "$device" "$live_args" "$superkey_file" | tr '\n' ' ')"
+        for pkg in "${grant_order[@]}"
+        do
+          if [[ "$live_uids" != *" ${to_grant[$pkg]} "* ]]
+          then
+            reboot_needed=1
+            live_pending+="${live_pending:+ }$pkg"
+          fi
+        done
+      fi
       ;;
     magisk)
       for pkg in "${grant_order[@]}"
@@ -6464,10 +6586,15 @@ sync_grants() {
     fi
   done
 
-  if [[ "$framework" == apatch && $failures -eq 0 ]]
+  if [[ -n "$reboot_needed" && $failures -eq 0 ]]
   then
-    log_warn "APatch loads its su grants at boot: reboot $device for them to take effect"
+    local live_hint=""
+    [[ -z "$superkey_file" ]] && live_hint=" (set root.superkey_file to apply grants live)"
+    log_warn "APatch applies ${live_pending:+the grant(s) of $live_pending and }revocations only at boot: reboot $device for them to take effect$live_hint"
     MODULES_CHANGED_COUNT=$((MODULES_CHANGED_COUNT + 1))
+  elif [[ "$framework" == apatch && $failures -eq 0 ]]
+  then
+    log_ok "APatch applied the grant(s) live, no reboot needed"
   fi
 
   [[ $failures -eq 0 ]]

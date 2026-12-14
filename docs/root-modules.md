@@ -74,6 +74,7 @@ root:
                              # and apply).
   grants:               # optional; apps that get su (see "root.grants" below)
     - com.example.app
+  superkey_file: ~/.config/declaroid/apatch.key  # optional; APatch only, see below
 modules:
   - id: <module id>       # matches the module's module.prop id= field
     name: <display name>   # optional, cosmetic only
@@ -153,8 +154,39 @@ How each framework is applied:
 | Framework | Where the grants live | Takes effect |
 | --- | --- | --- |
 | Magisk | `policies` table of its database, edited with `magisk --sqlite` | at once (the daemon reads the table on every su request); an existing row keeps its logging/notification settings |
-| APatch | `/data/adb/ap/package_config` (CSV `pkg,exclude,allow,uid,to_uid,sctx`) | after a reboot: apd loads the file into the kernel at boot, and its live sync needs the superkey, which declaroid does not have. `apply` counts it like a module change (reminder, `--reboot`). Other columns of an existing line (`exclude`, `sctx`) are kept; a revoked app's line stays with `allow=0` |
+| APatch | `/data/adb/ap/package_config` (CSV `pkg,exclude,allow,uid,to_uid,sctx`) | after a reboot, or at once with `root.superkey_file` (below). Other columns of an existing line (`exclude`, `sctx`) are kept; a revoked app's line stays with `allow=0`, which only a reboot applies |
 | KernelSU | kernel allowlist, set by its manager | not supported: `ksud` has no command to grant root, so `apply` warns and skips (untested, no device) |
+
+### Applying APatch grants without a reboot (`root.superkey_file`)
+
+apd loads `package_config` into the kernel at boot, and only a process that
+knows the superkey can make it do so later. `root.superkey_file` is the path
+of a file on the machine running declaroid (not on the phone; `~/` works)
+that holds the APatch superkey:
+
+```yaml
+root:
+  framework: apatch
+  superkey_file: ~/.config/declaroid/apatch.key
+  grants: [com.example.terminal]
+```
+
+With it, `apply` writes `package_config` as before, then starts apd's uid
+listener once with the key (`apd -s KEY uid-listener`) and stops it again,
+which loads the grants into the kernel, and checks that each app can run
+`su`. A grant that is in `package_config` but not live (for example from an
+earlier run without the key) is loaded the same way. If the key file is
+missing or the check fails, `apply` falls back to the reboot reminder.
+Revocations (`--enforce`) are not applied live; they still need a reboot.
+
+The key is a secret. declaroid reads it from the file and sends it over
+`adb`'s stdin into a `0600` file on the phone, which the root script removes
+right after starting apd; it is never printed, logged or put on the host's
+command line. apd accepts the key only as an argument (not on stdin or in
+the environment), so for the few seconds the listener runs, it is in apd's
+argument list on the phone, where only root can read it. Keep the key file
+`0600`; with Nix, give `superkey_file` the path as a string, never a Nix
+path, which would copy the key into the store.
 
 ## `xposed:` -- Xposed module state and scope (Vector/LSPosed)
 

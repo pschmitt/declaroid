@@ -50,6 +50,7 @@ let
     yamlImports = [ "/home/me/android/imports/base.yaml" ];
     lockPath = "/home/me/android/phone.lock.json";
     root.framework = "apatch";
+    root.superkey_file = "/home/me/apatch.key";
     root.grants = [ "com.example.automation" ];
     apps = {
       "com.example.bank".state.installed = false;
@@ -112,6 +113,7 @@ assert
     ];
   };
 assert config.root.framework == "apatch";
+assert config.root.superkey_file == "/home/me/apatch.key";
 assert
   lib.sort lib.lessThan config.root.grants == [
     "com.example.automation"
