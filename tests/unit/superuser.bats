@@ -1,0 +1,141 @@
+#!/usr/bin/env bats
+
+# The fake root shell below answers like Magisk's `magisk --sqlite` from a
+# state file, and the tests read MODULES_CHANGED_COUNT in the same shell that
+# changed it.
+# shellcheck disable=SC2001,SC2030,SC2031,SC2329
+
+bats_require_minimum_version 1.5.0
+
+load helpers/load_declaroid
+
+setup() {
+  load_declaroid
+
+  # Stand-ins for the adb-facing helpers (defined after load_declaroid, see
+  # module_state.bats). Magisk's table is the file "policies" (uid policy).
+  superuser_pkg_uid() {
+    case "$3" in
+      com.example.a) printf '10001\n' ;;
+      com.example.b) printf '10002\n' ;;
+    esac
+  }
+  run_root_shell() {
+    local cmd="$2" uid
+    printf '%s\n' "$cmd" >> "$BATS_TEST_TMPDIR/log"
+    case "$cmd" in
+      "echo ok")
+        printf 'ok\n'
+        ;;
+      *"SELECT uid,policy"*)
+        sed 's/^\([0-9]*\) \([0-9]*\)$/uid=\1|policy=\2/' "$BATS_TEST_TMPDIR/policies"
+        ;;
+      *"INSERT OR IGNORE"*)
+        uid="$(sed 's/.*VALUES(\([0-9]*\),.*/\1/' <<< "$cmd")"
+        grep -q "^$uid " "$BATS_TEST_TMPDIR/policies" || printf '%s 1\n' "$uid" >> "$BATS_TEST_TMPDIR/policies"
+        ;;
+      *"UPDATE policies"*)
+        uid="$(sed 's/.*WHERE uid=\([0-9]*\).*/\1/' <<< "$cmd")"
+        sed -i "s/^$uid .*/$uid 2/" "$BATS_TEST_TMPDIR/policies"
+        ;;
+      *"DELETE FROM policies"*)
+        uid="$(sed 's/.*WHERE uid=\([0-9]*\) .*/\1/' <<< "$cmd")"
+        sed -i "/^$uid 2\$/d" "$BATS_TEST_TMPDIR/policies"
+        ;;
+    esac
+  }
+  adb() { printf 'package:com.example.a uid:10001\npackage:com.example.b uid:10002\npackage:other.app uid:10050\n'; }
+  : > "$BATS_TEST_TMPDIR/policies"
+  MODULES_CHANGED_COUNT=0
+}
+
+@test "resolve_config: root.superuser is the union of imports and config" {
+  cat > "$BATS_TEST_TMPDIR/base.yaml" <<'YAML'
+root:
+  superuser: [com.example.a, com.example.b]
+YAML
+  cat > "$BATS_TEST_TMPDIR/dev.yaml" <<YAML
+imports: [base.yaml]
+root:
+  framework: magisk
+  superuser: [com.example.b, com.example.c]
+YAML
+
+  run resolve_config "$BATS_TEST_TMPDIR/dev.yaml"
+  [ "$status" -eq 0 ]
+  run yq -r '.root.superuser | join(" ")' "$output"
+  [ "$output" = "com.example.a com.example.b com.example.c" ]
+}
+
+@test "apatch_package_config_render: grants, adds and keeps other columns" {
+  local content=$'pkg,exclude,allow,uid,to_uid,sctx\nold.app,1,0,10009,0,u:r:x:s0\nkeep.app,0,1,10010,0,u:r:magisk:s0'
+
+  run apatch_package_config_render "$content" "old.app=10099 new.app=10020" ""
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "pkg,exclude,allow,uid,to_uid,sctx" ]
+  [ "${lines[1]}" = "old.app,1,1,10099,0,u:r:x:s0" ]
+  [ "${lines[2]}" = "keep.app,0,1,10010,0,u:r:magisk:s0" ]
+  [ "${lines[3]}" = "new.app,0,1,10020,0,u:r:magisk:s0" ]
+}
+
+@test "apatch_package_config_render: revoke only touches lines not wanted" {
+  local content=$'pkg,exclude,allow,uid,to_uid,sctx\nkeep.app,0,1,10010,0,u:r:magisk:s0\nother.app,0,1,10011,0,u:r:magisk:s0'
+
+  run apatch_package_config_render "$content" "keep.app=10010" 1
+  [ "${lines[1]}" = "keep.app,0,1,10010,0,u:r:magisk:s0" ]
+  [ "${lines[2]}" = "other.app,0,0,10011,0,u:r:magisk:s0" ]
+}
+
+@test "apatch_package_config_render: an empty file gets the header" {
+  run apatch_package_config_render "" "a=1" ""
+  [ "${lines[0]}" = "pkg,exclude,allow,uid,to_uid,sctx" ]
+  [ "${lines[1]}" = "a,0,1,1,0,u:r:magisk:s0" ]
+}
+
+@test "sync_superuser: Magisk grant is live, idempotent and leaves other grants alone" {
+  printf '10050 2\n' > "$BATS_TEST_TMPDIR/policies"
+  printf 'root:\n  superuser: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+
+  run sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" "" 1
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^10001 2$' "$BATS_TEST_TMPDIR/policies")" -eq 1 ]
+  grep -q '^10050 2$' "$BATS_TEST_TMPDIR/policies"
+
+  sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" "" 1
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/policies")" -eq 2 ]
+  [ "$MODULES_CHANGED_COUNT" -eq 0 ]
+}
+
+@test "sync_superuser: --enforce revokes other Magisk grants" {
+  printf '10050 2\n10001 1\n' > "$BATS_TEST_TMPDIR/policies"
+  printf 'root:\n  superuser: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+
+  run sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" 1 1
+  [ "$status" -eq 0 ]
+  run ! grep -q '^10050 ' "$BATS_TEST_TMPDIR/policies"
+  grep -q '^10001 2$' "$BATS_TEST_TMPDIR/policies"
+}
+
+@test "sync_superuser: --dry-run changes nothing" {
+  printf 'root:\n  superuser: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+
+  run sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 1 "" 1
+  [ "$status" -eq 0 ]
+  [ ! -s "$BATS_TEST_TMPDIR/policies" ]
+}
+
+@test "sync_superuser: an app that is not installed is skipped" {
+  printf 'root:\n  superuser: [com.example.missing]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+
+  run sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev magisk 0 "" "" 1
+  [ "$status" -eq 0 ]
+  [ ! -s "$BATS_TEST_TMPDIR/policies" ]
+}
+
+@test "sync_superuser: KernelSU is reported and skipped" {
+  printf 'root:\n  superuser: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+
+  run sync_superuser "$BATS_TEST_TMPDIR/c.yaml" dev kernelsu 0 "" "" 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"KernelSU"* ]]
+}

@@ -72,6 +72,8 @@ root:
                              # --root-framework overrides both of these, for a
                              # single invocation (also works with generate-config
                              # and apply).
+  superuser:               # optional; apps that get su (see "Superuser" below)
+    - com.example.app
 modules:
   - id: <module id>       # matches the module's module.prop id= field
     name: <display name>   # optional, cosmetic only
@@ -118,6 +120,41 @@ OK Play Integrity Fix [INJECT] (playintegrityfix) installed
 OK All modules processed successfully
 WRN 1 module(s) changed -- reboot the device(s) for changes to take effect
 ```
+
+## `root.superuser:` -- su grants for apps
+
+A rooted device only hands `su` to apps its root framework has granted.
+`root.superuser:` lists the package ids that must have it; `apply` grants it
+to each installed one, after the apps themselves are installed (a package
+that is not installed yet is reported and skipped; the next `apply` picks it
+up):
+
+```yaml
+root:
+  superuser:
+    - com.example.terminal
+    - com.example.automation
+```
+
+- Idempotent: an app that already has su (with its current uid, which
+  declaroid looks up with `pm list packages -U` at apply time) is left alone.
+- Grants that are not in the list are never touched, so apps granted by hand
+  (or by the framework's manager) stay. With `apply --enforce` (or
+  `enforce: true`) every other allowed grant is revoked instead, after a
+  confirmation (`-y` skips it). Only then does an empty list mean "nobody".
+- Lists in `imports:` files add up with the config's own list.
+- `--dry-run` prints what would be granted or revoked.
+- `declaroid modules` shows a second table of the configured apps against the
+  device: `granted`, `missing` (not granted yet) or `uninstalled`; `--full`
+  also lists the other grants as `extra`.
+
+How each framework is applied:
+
+| Framework | Where the grants live | Takes effect |
+| --- | --- | --- |
+| Magisk | `policies` table of its database, edited with `magisk --sqlite` | at once (the daemon reads the table on every su request); an existing row keeps its logging/notification settings |
+| APatch | `/data/adb/ap/package_config` (CSV `pkg,exclude,allow,uid,to_uid,sctx`) | after a reboot: apd loads the file into the kernel at boot, and its live sync needs the superkey, which declaroid does not have. `apply` counts it like a module change (reminder, `--reboot`). Other columns of an existing line (`exclude`, `sctx`) are kept; a revoked app's line stays with `allow=0` |
+| KernelSU | kernel allowlist, set by its manager | not supported: `ksud` has no command to grant root, so `apply` warns and skips (untested, no device) |
 
 ## `xposed:` -- Xposed module state and scope (Vector/LSPosed)
 

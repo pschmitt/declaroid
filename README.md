@@ -30,8 +30,8 @@ is not declared.
   `configs:` applies a whole fleet, `if:` conditions entries on device
   properties, and devices are matched by model, codename or serial. See
   [Configuration](docs/config.md).
-- **Root modules and Xposed**: installs APatch/Magisk modules and sets
-  Vector/LSPosed module state and scope. See
+- **Root modules and Xposed**: installs APatch/Magisk modules, grants su to
+  listed apps (`root.superuser`) and sets Vector/LSPosed module state and scope. See
   [Root modules and Xposed](docs/root-modules.md).
 - **Android settings**: declare settings such as the clock format and ADB
   authorization timeout. See [Configuration](docs/config.md#android-settings).
@@ -99,7 +99,7 @@ declaroid apply                   # show the plan, confirm, install
 | [Commands](docs/commands.md) | Commands, options, generating a config, plans, `--enforce` |
 | [Configuration](docs/config.md) | Config resolution, `imports:`, `configs:`, device matching, users, permissions, `state:`, `if:` |
 | [Stores](docs/stores.md) | Google Play, F-Droid, IzzyOnDroid, GitHub, URL, local files, caching |
-| [Root modules and Xposed](docs/root-modules.md) | APatch/Magisk modules, Vector/LSPosed modules and scope |
+| [Root modules and Xposed](docs/root-modules.md) | APatch/Magisk modules, su grants for apps, Vector/LSPosed modules and scope |
 | [Obtainium](docs/obtainium.md) | Tracking GitHub apps in Obtainium |
 | [F-Droid auto-updates](docs/fdroid.md) | Installer of record, privileged system app, F-Droid settings and repos |
 | [Nix bundles](docs/nix-bundles.md) | `declaroid lock`, `lib.mkBundle`, `apply --bundle` |

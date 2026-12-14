@@ -11,7 +11,7 @@ $ declaroid COMMAND [OPTIONS]
 | `apply` | Download (if not already cached) and install configured apps and root modules (shows a plan, prompts to confirm) |
 | `uninstall` | Uninstall configured apps (no download) |
 | `diff` | Show which configured apps are installed vs missing, no changes made (`--full`: also list device apps not in the config) |
-| `modules` | Show configured root modules (APatch/Magisk) vs what's on the device, read-only (`--full`: also list device modules not in the config; `apply` actually installs a missing one) |
+| `modules` | Show configured root modules (APatch/Magisk) and `root.superuser` grants vs what's on the device, read-only (`--full`: also list device modules/grants not in the config; `apply` actually installs/grants them) |
 | `search QUERY` | Search Google Play and/or F-Droid; no device or config needed |
 | `add QUERY` | Search, then append the picked app to the config (fzf picker if more than one match) |
 | `download QUERY`, `dl` | Search, then download the picked app's APK(s) to `-o`/`--output` (default: `.`); no device or config needed |

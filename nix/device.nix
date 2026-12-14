@@ -127,6 +127,7 @@ let
     "apps"
     "modules"
     "settings"
+    "root"
   ];
 in
 {
@@ -169,6 +170,28 @@ in
         The root modules, keyed by module id; each takes every key of a
         declaroid `modules:` entry. A list of entries works too.
       '';
+    };
+
+    root = mkOption {
+      type = types.submodule {
+        freeformType = freeform;
+        options = {
+          enabled = nullOr types.bool "Set to `false` to skip root handling entirely.";
+          framework = nullOr (types.enum [
+            "apatch"
+            "magisk"
+          ]) "The root framework (auto-detected when unset).";
+          superuser = nullOr (types.listOf types.str) ''
+            Package ids that get su: declaroid's `root.superuser`. `apply`
+            grants it to the installed ones (Magisk at once, APatch after a
+            reboot) and leaves other grants alone, unless `--enforce`
+            revokes them (`[ ]` then revokes every grant). The lists of the
+            YAML `imports` add up with it.
+          '';
+        };
+      };
+      default = { };
+      description = "Root handling (declaroid's `root:`).";
     };
 
     settings = mkOption {
