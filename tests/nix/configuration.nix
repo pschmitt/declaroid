@@ -49,9 +49,11 @@ let
     settings.charging_limit = 70;
     yamlImports = [ "/home/me/android/imports/base.yaml" ];
     lockPath = "/home/me/android/phone.lock.json";
-    root.framework = "apatch";
-    root.superkey_file = "/home/me/apatch.key";
-    root.grants = [ "com.example.automation" ];
+    root = {
+      framework = "apatch";
+      superkey_file = "/home/me/apatch.key";
+      grants = [ "com.example.automation" ];
+    };
     apps = {
       "com.example.bank".state.installed = false;
       "com.example.dropped".enable = false;
