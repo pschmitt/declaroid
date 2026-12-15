@@ -94,6 +94,7 @@ _declaroid() {
             '--reboot[Reboot the target device(s) at the end if any module(s) were installed]' \
             '(-y --yes --noconfirm --no-confirm)'{-y,--yes,--noconfirm,--no-confirm}'[Skip the apply/--enforce confirmation prompts]' \
             '(-v --verbose)'{-v,--verbose}'[Log each already-installed app skipped, not just a count]' \
+            '--json[Emit JSON Lines events on stdout instead of log lines]' \
             '--root-framework[Force which root framework to use]:framework:(apatch magisk)'
           ;;
         uninstall)
@@ -103,6 +104,7 @@ _declaroid() {
         diff)
           _declaroid_common_args \
             '--sort-by[Sort output]:key:(name pkg)' \
+            '--json[Emit JSON Lines events instead of a table]' \
             '--full[Also list device apps that are not in the config]'
           ;;
         lock)
@@ -121,6 +123,7 @@ _declaroid() {
         modules)
           _declaroid_common_args \
             '--root-framework[Force which root framework to use]:framework:(apatch magisk)' \
+            '--json[Emit JSON Lines events instead of a table]' \
             '--full[Also list device modules that are not in the config]'
           ;;
         search)

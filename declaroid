@@ -82,7 +82,14 @@ set_cleanup_trap() {
 # so a `-t 1` check inside hyperlink() would always see "not a tty" and
 # silently never emit a link. HYPERLINKS (like the C_* vars) is safe to read
 # from inside a subshell since it's an ordinary variable, not a live fd test.
-if [[ -t 1 && -z "${NO_COLOR:-}" ]]
+# FORCE_COLOR/CLICOLOR_FORCE (any non-empty value other than 0) force colors
+# even when stdout is not a terminal (a daemon streaming the output to a web
+# UI, a pager); NO_COLOR still wins. Hyperlinks stay tty-only: not every
+# consumer of forced colors renders OSC 8.
+COLOR_FORCED=""
+[[ -n "${FORCE_COLOR:-}" && "${FORCE_COLOR:-}" != 0 ]] && COLOR_FORCED=1
+[[ -n "${CLICOLOR_FORCE:-}" && "${CLICOLOR_FORCE:-}" != 0 ]] && COLOR_FORCED=1
+if [[ ( -t 1 || -n "$COLOR_FORCED" ) && -z "${NO_COLOR:-}" ]]
 then
   C_RESET=$'\e[0m'
   C_BOLD=$'\e[1m'
@@ -91,7 +98,8 @@ then
   C_YELLOW=$'\e[33m'
   C_BLUE=$'\e[34m'
   C_CYAN=$'\e[36m'
-  HYPERLINKS=1
+  HYPERLINKS=""
+  [[ -t 1 ]] && HYPERLINKS=1
 else
   C_RESET=''
   C_BOLD=''
@@ -106,23 +114,68 @@ fi
 # Prefix style mirrors this author's echo_info/echo_success/echo_warning/
 # echo_error zsh helpers (see e.g. secrets/sops-init.sh in nixos-config):
 # bold + color + a bare label (no brackets), not padded to a common width.
+# Machine-readable event stream (--json on apply, diff and modules): JSON
+# Lines, one object per line with an "event" field, written as soon as each
+# fact is known. JSON_EVENTS is a `local` of those commands (dynamic scope,
+# like DRY_RUN). json_stream_begin keeps the original stdout on fd 9, which
+# is all emit_event writes to, and points fd 1 at stderr: stdout then carries
+# only events, and stray output of external tools lands on stderr. Using an
+# fd (not plain stdout) also makes events safe inside functions whose stdout
+# is captured with $(...). While JSON_EVENTS is set every log_* line becomes
+# {"event":"log","level":"info|warn|error","message":...}.
+# Usage: emit_event EVENT [KEY VALUE]...  KEY is a string value; ":KEY" takes
+# VALUE as raw JSON (true, 12, null, ...).
+json_stream_begin() {
+  [[ -n "${JSON_STREAM_ACTIVE:-}" ]] && return 0
+  JSON_STREAM_ACTIVE=1
+  exec 9>&1 1>&2
+}
+
+emit_event() {
+  [[ -n "${JSON_EVENTS:-}" ]] || return 0
+  local event="$1"
+  shift
+  local -a args=()
+  while (( $# >= 2 ))
+  do
+    if [[ "$1" == :* ]]
+    then
+      args+=(--argjson "${1#:}" "$2")
+    else
+      args+=(--arg "$1" "$2")
+    fi
+    shift 2
+  done
+  jq -nc --arg event "$event" "${args[@]}" '$ARGS.named' >&9
+}
+
+# JSON true/false for a shell flag (non-empty = true).
+json_bool() {
+  [[ -n "$1" ]] && printf 'true\n' || printf 'false\n'
+}
+
 log_step() {
+  [[ -n "${JSON_EVENTS:-}" ]] && { emit_event log level info message "$1"; return 0; }
   printf '%s%sINF%s %s\n' "$C_BOLD" "$C_BLUE" "$C_RESET" "$1" >&2
 }
 
 log_skip() {
+  [[ -n "${JSON_EVENTS:-}" ]] && { emit_event log level info message "$1"; return 0; }
   printf '%s%sSKP%s %s\n' "$C_BOLD" "$C_YELLOW" "$C_RESET" "$1" >&2
 }
 
 log_ok() {
+  [[ -n "${JSON_EVENTS:-}" ]] && { emit_event log level info message "$1"; return 0; }
   printf '%s%sOK%s %s\n' "$C_BOLD" "$C_GREEN" "$C_RESET" "$1" >&2
 }
 
 log_warn() {
+  [[ -n "${JSON_EVENTS:-}" ]] && { emit_event log level warn message "$1"; return 0; }
   printf '%s%sWRN%s %s\n' "$C_BOLD" "$C_YELLOW" "$C_RESET" "$1" >&2
 }
 
 log_error() {
+  [[ -n "${JSON_EVENTS:-}" ]] && { emit_event log level error message "$1"; return 0; }
   printf '%s%sERR%s %s\n' "$C_BOLD" "$C_RED" "$C_RESET" "$1" >&2
 }
 
@@ -243,6 +296,12 @@ ${C_BOLD}Options:${C_RESET}
   ${C_YELLOW}-j, --jobs N${C_RESET}          (generate-config only) Resolve up to N app names in parallel (default: 6)
       ${C_YELLOW}--full${C_RESET}              (diff, modules) Also list device apps/modules that aren't in the
                           config, as "extra"
+      ${C_YELLOW}--json${C_RESET}              (apply, diff, modules) Machine-readable output: JSON Lines on stdout, one
+                          event per line, written as soon as each fact is known
+                          (event: start, app, module, grant, step, log, summary, done);
+                          log lines and tool output go to stderr or become log events.
+                          Set FORCE_COLOR=1 (or CLICOLOR_FORCE=1) to keep colors in the
+                          human output when stdout is not a terminal; NO_COLOR disables them.
       ${C_YELLOW}--root-framework apatch|magisk${C_RESET}
                           (apply, modules, generate-config) Force which root framework to
                           use instead of the config's root.framework/auto-detection
@@ -6644,10 +6703,14 @@ for_each_app() {
     # would otherwise cause.
     [[ -z "$CURRENT_PKG" ]] && continue
 
+    emit_event step phase "${app_fn%_app}" status running label "$CURRENT_NAME" package "$CURRENT_PKG" source "$CURRENT_STORE" message ""
     if ! "$app_fn"
     then
+      emit_event step phase "${app_fn%_app}" status error label "$CURRENT_NAME" package "$CURRENT_PKG" source "$CURRENT_STORE" message "failed"
       log_error "$CURRENT_NAME ($CURRENT_PKG) failed"
       failures=$((failures + 1))
+    else
+      emit_event step phase "${app_fn%_app}" status ok label "$CURRENT_NAME" package "$CURRENT_PKG" source "$CURRENT_STORE" message ""
     fi
   done 3< <(app_rows "$config")
 
@@ -7068,6 +7131,7 @@ cmd_apply() {
   local GRANT_PERMISSIONS=""
   local do_reboot=""
   local assume_yes=""
+  local JSON_EVENTS=""
   local cli_root_framework=""
   local BUNDLE_DIR="${DECLAROID_BUNDLE:-}"
 
@@ -7121,6 +7185,10 @@ cmd_apply() {
         VERBOSE=1
         shift
         ;;
+      --json)
+        JSON_EVENTS=1
+        shift
+        ;;
       --bulk|--all-devices|--all)
         bulk=1
         shift
@@ -7148,6 +7216,8 @@ cmd_apply() {
   esac
 
   check_deps adb yq sha256sum
+  [[ -n "$JSON_EVENTS" ]] && check_deps jq
+  [[ -n "$JSON_EVENTS" ]] && json_stream_begin
 
   # Resolved once, before a meta config fans out: the exported directory is
   # what every leaf's own apply then picks up (no second nix build).
@@ -7303,6 +7373,7 @@ cmd_apply() {
   for DEVICE_SERIAL in "${devices[@]}"
   do
     log_step "Target device: $(format_target_device "$DEVICE_SERIAL")"
+    emit_event start command apply device "$DEVICE_SERIAL" :enforce "$(json_bool "$enforce")" :dry_run "$(json_bool "$DRY_RUN")"
     TARGET_USER="$(resolve_target_user "$DEVICE_SERIAL")"
 
     # Shadows $config with a copy that's had every apps:/modules: entry
@@ -7559,9 +7630,13 @@ cmd_apply() {
         do
           IFS=$'\t' read -r CURRENT_NAME CURRENT_PKG <<< "$removal_row"
 
+          emit_event step phase uninstall status running label "$CURRENT_NAME" package "$CURRENT_PKG" source "" message ""
           if ! uninstall_app
           then
+            emit_event step phase uninstall status error label "$CURRENT_NAME" package "$CURRENT_PKG" source "" message "failed"
             overall_rc=1
+          else
+            emit_event step phase uninstall status ok label "$CURRENT_NAME" package "$CURRENT_PKG" source "" message ""
           fi
         done
       fi
@@ -7652,6 +7727,7 @@ cmd_apply() {
   fi
 
   maybe_run_adb_stop_cmd "$config" "$DRY_RUN"
+  emit_event "done" :ok "$([[ $overall_rc -eq 0 ]] && echo true || echo false)" :exit_code "$overall_rc"
 
   return "$overall_rc"
 }
@@ -9189,6 +9265,111 @@ list_extra_modules() {
   done
 }
 
+# Emits one NAME\tPKG\tSTORE\tSTATUS row per configured app (status:
+# installed, missing, disabled, unwanted, removed), plus an "extra" row per
+# device app that isn't in the config when $3 is non-empty, sorted
+# case-insensitively on field $2. Shared by diff's table and --json output.
+# Reads DEVICE_SERIAL from the caller (dynamic scope).
+diff_rows() {
+  local device_config="$1"
+  local sort_field="$2"
+  local full="$3"
+  local CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR CURRENT_ABI
+
+  {
+    while IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR CURRENT_ABI <&3
+    do
+      # See for_each_app's comment on the same guard.
+      [[ -z "$CURRENT_PKG" ]] && continue
+
+      if [[ "$CURRENT_STATE_INSTALLED" == false ]]
+      then
+        if is_installed "$DEVICE_SERIAL" "$CURRENT_PKG"
+        then
+          printf '%s\t%s\t%s\tunwanted\n' "$CURRENT_NAME" "$CURRENT_PKG" "$CURRENT_STORE"
+        else
+          printf '%s\t%s\t%s\tremoved\n' "$CURRENT_NAME" "$CURRENT_PKG" "$CURRENT_STORE"
+        fi
+      elif ! is_installed "$DEVICE_SERIAL" "$CURRENT_PKG"
+      then
+        printf '%s\t%s\t%s\tmissing\n' "$CURRENT_NAME" "$CURRENT_PKG" "$CURRENT_STORE"
+      elif is_pkg_disabled "$DEVICE_SERIAL" "$CURRENT_PKG"
+      then
+        printf '%s\t%s\t%s\tdisabled\n' "$CURRENT_NAME" "$CURRENT_PKG" "$CURRENT_STORE"
+      else
+        printf '%s\t%s\t%s\tinstalled\n' "$CURRENT_NAME" "$CURRENT_PKG" "$CURRENT_STORE"
+      fi
+    done 3< <(app_rows "$device_config")
+
+    if [[ -n "$full" ]]
+    then
+      local -a extra_pkgs
+      mapfile -t extra_pkgs < <(list_extra_pkgs "$device_config" "$DEVICE_SERIAL")
+
+      local extra_pkg
+      for extra_pkg in "${extra_pkgs[@]}"
+      do
+        printf '%s\t%s\t%s\textra\n' "$extra_pkg" "$extra_pkg" "?"
+      done
+    fi
+  } | if [[ -n "${JSON_EVENTS:-}" ]]
+  then
+    cat
+  else
+    sort -t $'\t' -k"${sort_field},${sort_field}" -f
+  fi
+}
+
+# diff --json: turns diff_rows' stdin into events for device $1 ($2: "full",
+# non-empty or not), as the rows arrive:
+#   {"event":"app","package","label","source","status","action","installed",
+#    "current","wanted"}
+# status is installed/missing/disabled/unwanted/removed/extra; action is what
+# apply would do: install (missing), remove (unwanted), keep (installed,
+# disabled, removed) or extra (on the device, not in the config; --enforce
+# would remove it). current is the device's versionCode (one `pm list
+# packages --show-versioncode`), null when absent; wanted is always null (the
+# store's latest version isn't resolved by a read-only diff). Ends with
+# {"event":"summary","configured","installed","missing","disabled",
+# "unwanted","removed","extra"}.
+diff_rows_to_events() {
+  local device="$1"
+  local full="$2"
+  local -A versions=() counts=()
+  local line pkg code name store status action installed
+
+  while IFS= read -r line
+  do
+    pkg="${line%% *}"
+    pkg="${pkg#package:}"
+    code="${line##*versionCode:}"
+    [[ "$code" =~ ^[0-9]+$ ]] && versions["$pkg"]="$code"
+  done < <(adb -s "$device" shell 'pm list packages --show-versioncode' </dev/null 2>/dev/null | tr -d '\r')
+
+  while IFS=$'\t' read -r name pkg store status
+  do
+    [[ -z "$pkg" ]] && continue
+    case "$status" in
+      missing) action=install ;;
+      unwanted) action=remove ;;
+      extra) action=extra ;;
+      *) action=keep ;;
+    esac
+    installed=""
+    case "$status" in
+      installed|disabled|unwanted|extra) installed=1 ;;
+    esac
+    counts[$status]=$(( ${counts[$status]:-0} + 1 ))
+    emit_event app package "$pkg" label "$name" source "$store" status "$status" action "$action" \
+      :installed "$(json_bool "$installed")" :current "${versions[$pkg]:-null}" :wanted null
+  done
+
+  emit_event summary \
+    :configured "$(( ${counts[installed]:-0} + ${counts[missing]:-0} + ${counts[disabled]:-0} + ${counts[unwanted]:-0} + ${counts[removed]:-0} ))" \
+    :installed "${counts[installed]:-0}" :missing "${counts[missing]:-0}" :disabled "${counts[disabled]:-0}" \
+    :unwanted "${counts[unwanted]:-0}" :removed "${counts[removed]:-0}" :extra "${counts[extra]:-0}"
+}
+
 cmd_diff() {
   local -a orig_args=("$@")
   local config="$DEFAULT_CONFIG"
@@ -9196,6 +9377,7 @@ cmd_diff() {
   local bulk=""
   local sort_by="name"
   local full=""
+  local JSON_EVENTS=""
   local DRY_RUN=""
 
   while [[ -n "${1:-}" ]]
@@ -9228,6 +9410,10 @@ cmd_diff() {
         full=1
         shift
         ;;
+      --json)
+        JSON_EVENTS=1
+        shift
+        ;;
       -k|--dry-run|--dryrun)
         # This command itself is already read-only (nothing to preview),
         # but still tracked so maybe_run_adb_stop_cmd at the end can
@@ -9254,6 +9440,7 @@ cmd_diff() {
   esac
 
   check_deps adb yq
+  [[ -n "$JSON_EVENTS" ]] && { check_deps jq; json_stream_begin; }
 
   if ! resolve_or_dispatch_config cmd_diff "$config" "${orig_args[@]}"
   then
@@ -9275,7 +9462,7 @@ cmd_diff() {
   local -a devices
   mapfile -t devices <<< "$devices_raw"
 
-  local DEVICE_SERIAL CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR CURRENT_ABI device_config
+  local DEVICE_SERIAL device_config
   for DEVICE_SERIAL in "${devices[@]}"
   do
     log_step "Target device: $(format_target_device "$DEVICE_SERIAL")"
@@ -9285,50 +9472,21 @@ cmd_diff() {
       continue
     fi
 
-    {
-      printf 'NAME\tPKG\tSTORE\tSTATUS\n'
+    if [[ -n "$JSON_EVENTS" ]]
+    then
+      emit_event start command diff device "$DEVICE_SERIAL" :full "$(json_bool "$full")"
+      diff_rows "$device_config" "$sort_field" "$full" | diff_rows_to_events "$DEVICE_SERIAL" "$full"
+    else
       {
-        while IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR CURRENT_ABI <&3
-        do
-          # See for_each_app's comment on the same guard.
-          [[ -z "$CURRENT_PKG" ]] && continue
-
-          if [[ "$CURRENT_STATE_INSTALLED" == false ]]
-          then
-            if is_installed "$DEVICE_SERIAL" "$CURRENT_PKG"
-            then
-              printf '%s\t%s\t%s\tunwanted\n' "$CURRENT_NAME" "$CURRENT_PKG" "$CURRENT_STORE"
-            else
-              printf '%s\t%s\t%s\tremoved\n' "$CURRENT_NAME" "$CURRENT_PKG" "$CURRENT_STORE"
-            fi
-          elif ! is_installed "$DEVICE_SERIAL" "$CURRENT_PKG"
-          then
-            printf '%s\t%s\t%s\tmissing\n' "$CURRENT_NAME" "$CURRENT_PKG" "$CURRENT_STORE"
-          elif is_pkg_disabled "$DEVICE_SERIAL" "$CURRENT_PKG"
-          then
-            printf '%s\t%s\t%s\tdisabled\n' "$CURRENT_NAME" "$CURRENT_PKG" "$CURRENT_STORE"
-          else
-            printf '%s\t%s\t%s\tinstalled\n' "$CURRENT_NAME" "$CURRENT_PKG" "$CURRENT_STORE"
-          fi
-        done 3< <(app_rows "$device_config")
-
-        if [[ -n "$full" ]]
-        then
-          local -a extra_pkgs
-          mapfile -t extra_pkgs < <(list_extra_pkgs "$device_config" "$DEVICE_SERIAL")
-
-          local extra_pkg
-          for extra_pkg in "${extra_pkgs[@]}"
-          do
-            printf '%s\t%s\t%s\textra\n' "$extra_pkg" "$extra_pkg" "?"
-          done
-        fi
-      } | sort -t $'\t' -k"${sort_field},${sort_field}" -f
-    } | render_table | colorize_word installed "$C_GREEN" | colorize_word missing "$C_YELLOW" | colorize_word extra "$C_RED" | colorize_word disabled "$C_CYAN" | colorize_word unwanted "$C_RED" | colorize_word removed "$C_GREEN"
+        printf 'NAME\tPKG\tSTORE\tSTATUS\n'
+        diff_rows "$device_config" "$sort_field" "$full"
+      } | render_table | colorize_word installed "$C_GREEN" | colorize_word missing "$C_YELLOW" | colorize_word extra "$C_RED" | colorize_word disabled "$C_CYAN" | colorize_word unwanted "$C_RED" | colorize_word removed "$C_GREEN"
+    fi
 
     [[ "$device_config" != "$config" ]] && rm -f "$device_config"
   done
 
+  emit_event "done" :ok true
   maybe_run_adb_stop_cmd "$config" "$DRY_RUN"
 }
 
@@ -9342,10 +9500,10 @@ cmd_diff() {
 # state.installed:/state.disabled: convergence, `--enforce` removal of
 # unconfigured modules) -- see install_module_app/sync_module_disabled_state/
 # enforce_modules.
-# Read-only: the configured root.grants packages against the su grants on
-# the device, as a table (PACKAGE, UID, STATUS: granted, missing, not
-# installed; --full also lists the other grants as extra).
-show_grants() {
+# Emits one PACKAGE\tUID\tSTATUS row per root.grants entry (granted,
+# missing, uninstalled), plus an "extra" row per other su grant when $5 is
+# non-empty. Same arguments as show_grants.
+grants_status_rows() {
   local config="$1"
   local device="$2"
   local framework="$3"
@@ -9366,7 +9524,6 @@ show_grants() {
 
   mapfile -t wanted_pkgs < <(grants_pkgs "$config")
   {
-    printf 'GRANT\tUID\tSTATUS\n'
     for pkg in "${wanted_pkgs[@]}"
     do
       [[ -z "$pkg" ]] && continue
@@ -9388,10 +9545,112 @@ show_grants() {
       do
         [[ -z "$row" ]] && continue
         IFS="$ROW_SEP" read -r pkg uid allow <<< "$row"
-        [[ "$allow" == 1 && -z "${want_set[$pkg]:-}" ]] && printf '%s\t%s\textra\n' "$pkg" "$uid"
+        if [[ "$allow" == 1 && -z "${want_set[$pkg]:-}" ]]
+        then
+          printf '%s\t%s\textra\n' "$pkg" "$uid"
+        fi
       done
     fi
+  }
+}
+
+# Read-only: the configured root.grants packages against the su grants on
+# the device, as a table (PACKAGE, UID, STATUS: granted, missing, not
+# installed; --full also lists the other grants as extra).
+show_grants() {
+  {
+    printf 'GRANT\tUID\tSTATUS\n'
+    grants_status_rows "$@"
   } | render_table | colorize_word granted "$C_GREEN" | colorize_word missing "$C_YELLOW" | colorize_word extra "$C_RED"
+}
+
+# Emits one NAME\tID\tVERSION\tENABLED\tSTATUS row per configured root module
+# (status installed/missing) plus, when $1 is non-empty, an "extra" row per
+# unconfigured device module, sorted by name. Reads configured_rows
+# (id<ROW_SEP>name) and device_rows (id\tname\tversion\tenabled) from
+# cmd_modules' scope (dynamic scope, like DEVICE_SERIAL).
+modules_rows() {
+  local full="$1"
+  {
+    local crow cid cname drow did dname dversion denabled found
+    for crow in "${configured_rows[@]}"
+    do
+      IFS="$ROW_SEP" read -r cid cname <<< "$crow"
+      found=""
+
+      for drow in "${device_rows[@]}"
+      do
+        IFS=$'\t' read -r did dname dversion denabled <<< "$drow"
+        if [[ "$did" == "$cid" ]]
+        then
+          printf '%s\t%s\t%s\t%s\tinstalled\n' "$dname" "$did" "$dversion" "$denabled"
+          found=1
+          break
+        fi
+      done
+
+      [[ -z "$found" ]] && printf '%s\t%s\t%s\t%s\tmissing\n' "$cname" "$cid" "-" "-"
+    done
+
+    if [[ -n "$full" ]]
+    then
+      for drow in "${device_rows[@]}"
+      do
+        IFS=$'\t' read -r did dname dversion denabled <<< "$drow"
+        # See list_extra_modules' identical check -- an auto-generated
+        # companion module (Zygisk Next's zn_magisk_compat, etc.)
+        # isn't "extra" in any actionable sense, so don't clutter
+        # --full's report with it either.
+        is_module_plumbing_id "$did" && continue
+        found=""
+        for crow in "${configured_rows[@]}"
+        do
+          IFS="$ROW_SEP" read -r cid cname <<< "$crow"
+          [[ "$did" == "$cid" ]] && found=1 && break
+        done
+        [[ -n "$found" ]] && continue
+        printf '%s\t%s\t%s\t%s\textra\n' "$dname" "$did" "$dversion" "$denabled"
+      done
+    fi
+  } | sort -t $'\t' -k1,1 -f
+}
+
+# modules --json: turns modules_rows' stdin into events for device $1 (root
+# framework $2), then the grants rows in $3 (grants_status_rows output):
+#   {"event":"module","name","id","version","enabled","state"}  (state:
+#    installed/missing/extra; enabled true/false/null; version null if missing)
+#   {"event":"grant","package","uid","state"}  (granted/missing/uninstalled/
+#    extra; uid null when not installed)
+#   {"event":"summary","installed","missing","extra","grants_granted",
+#    "grants_missing"}
+modules_rows_to_events() {
+  local grants="$3"
+  local name id version enabled status pkg uid
+  local -A counts=()
+
+  while IFS=$'\t' read -r name id version enabled status
+  do
+    [[ -z "$id" ]] && continue
+    counts[$status]=$(( ${counts[$status]:-0} + 1 ))
+    [[ "$version" == "-" ]] && version=""
+    case "$enabled" in
+      yes) enabled=true ;;
+      no) enabled=false ;;
+      *) enabled=null ;;
+    esac
+    emit_event module name "$name" id "$id" version "$version" :enabled "$enabled" state "$status"
+  done
+
+  while IFS=$'\t' read -r pkg uid status
+  do
+    [[ -z "$pkg" ]] && continue
+    counts["grant_$status"]=$(( ${counts["grant_$status"]:-0} + 1 ))
+    [[ "$uid" =~ ^[0-9]+$ ]] || uid=null
+    emit_event grant package "$pkg" :uid "$uid" state "$status"
+  done <<< "$grants"
+
+  emit_event summary :installed "${counts[installed]:-0}" :missing "${counts[missing]:-0}" :extra "${counts[extra]:-0}" \
+    :grants_granted "${counts[grant_granted]:-0}" :grants_missing "${counts[grant_missing]:-0}"
 }
 
 cmd_modules() {
@@ -9401,6 +9660,7 @@ cmd_modules() {
   local cli_framework=""
   local bulk=""
   local full=""
+  local JSON_EVENTS=""
   local DRY_RUN=""
 
   while [[ -n "${1:-}" ]]
@@ -9433,6 +9693,10 @@ cmd_modules() {
         full=1
         shift
         ;;
+      --json)
+        JSON_EVENTS=1
+        shift
+        ;;
       -k|--dry-run|--dryrun)
         # This command itself is already read-only (nothing to preview),
         # but still tracked so maybe_run_adb_stop_cmd at the end can
@@ -9458,6 +9722,7 @@ cmd_modules() {
   esac
 
   check_deps adb yq jq
+  [[ -n "$JSON_EVENTS" ]] && json_stream_begin
 
   if ! resolve_or_dispatch_config cmd_modules "$config" "${orig_args[@]}"
   then
@@ -9479,7 +9744,7 @@ cmd_modules() {
   mapfile -t devices <<< "$devices_raw"
 
   local DEVICE_SERIAL framework device_config
-  local -a configured_rows
+  local -a configured_rows device_rows
   for DEVICE_SERIAL in "${devices[@]}"
   do
     log_step "Target device: $(format_target_device "$DEVICE_SERIAL")"
@@ -9492,62 +9757,36 @@ cmd_modules() {
     if ! framework="$(resolve_root_framework "$device_config" "$cli_framework" "$DEVICE_SERIAL")"
     then
       log_ok "Root not enabled/detected on $DEVICE_SERIAL"
+      if [[ -n "$JSON_EVENTS" ]]
+      then
+        emit_event start command modules device "$DEVICE_SERIAL" framework "" :full "$(json_bool "$full")"
+        emit_event summary :installed 0 :missing 0 :extra 0 :grants_granted 0 :grants_missing 0
+      fi
       [[ "$device_config" != "$config" ]] && rm -f "$device_config"
       continue
     fi
 
     mapfile -t configured_rows < <(yq -r '(.modules // [])[] | [.id, (.name // .id)] | join("'"$ROW_SEP"'")' "$device_config")
 
-    local -a device_rows
     mapfile -t device_rows < <(list_root_modules "$DEVICE_SERIAL" "$framework")
 
-    {
-      printf 'NAME\tID\tVERSION\tENABLED\tSTATUS\n'
+    if [[ -n "$JSON_EVENTS" ]]
+    then
+      local grants_rows=""
+      if grants_configured "$device_config" || [[ -n "$full" ]]
+      then
+        grants_rows="$(grants_status_rows "$device_config" "$DEVICE_SERIAL" "$framework" "$(resolve_target_user "$DEVICE_SERIAL")" "$full")"
+      fi
+      emit_event start command modules device "$DEVICE_SERIAL" framework "$framework" :full "$(json_bool "$full")"
+      modules_rows "$full" | modules_rows_to_events "$DEVICE_SERIAL" "$framework" "$grants_rows"
+    else
       {
-        local crow cid cname drow did dname dversion denabled found
-        for crow in "${configured_rows[@]}"
-        do
-          IFS="$ROW_SEP" read -r cid cname <<< "$crow"
-          found=""
+        printf 'NAME\tID\tVERSION\tENABLED\tSTATUS\n'
+        modules_rows "$full"
+      } | render_table | colorize_word installed "$C_GREEN" | colorize_word missing "$C_YELLOW" | colorize_word extra "$C_RED"
+    fi
 
-          for drow in "${device_rows[@]}"
-          do
-            IFS=$'\t' read -r did dname dversion denabled <<< "$drow"
-            if [[ "$did" == "$cid" ]]
-            then
-              printf '%s\t%s\t%s\t%s\tinstalled\n' "$dname" "$did" "$dversion" "$denabled"
-              found=1
-              break
-            fi
-          done
-
-          [[ -z "$found" ]] && printf '%s\t%s\t%s\t%s\tmissing\n' "$cname" "$cid" "-" "-"
-        done
-
-        if [[ -n "$full" ]]
-        then
-          for drow in "${device_rows[@]}"
-          do
-            IFS=$'\t' read -r did dname dversion denabled <<< "$drow"
-            # See list_extra_modules' identical check -- an auto-generated
-            # companion module (Zygisk Next's zn_magisk_compat, etc.)
-            # isn't "extra" in any actionable sense, so don't clutter
-            # --full's report with it either.
-            is_module_plumbing_id "$did" && continue
-            found=""
-            for crow in "${configured_rows[@]}"
-            do
-              IFS="$ROW_SEP" read -r cid cname <<< "$crow"
-              [[ "$did" == "$cid" ]] && found=1 && break
-            done
-            [[ -n "$found" ]] && continue
-            printf '%s\t%s\t%s\t%s\textra\n' "$dname" "$did" "$dversion" "$denabled"
-          done
-        fi
-      } | sort -t $'\t' -k1,1 -f
-    } | render_table | colorize_word installed "$C_GREEN" | colorize_word missing "$C_YELLOW" | colorize_word extra "$C_RED"
-
-    if grants_configured "$device_config" || [[ -n "$full" ]]
+    if [[ -z "$JSON_EVENTS" ]] && { grants_configured "$device_config" || [[ -n "$full" ]]; }
     then
       show_grants "$device_config" "$DEVICE_SERIAL" "$framework" "$(resolve_target_user "$DEVICE_SERIAL")" "$full"
     fi
@@ -9555,6 +9794,7 @@ cmd_modules() {
     [[ "$device_config" != "$config" ]] && rm -f "$device_config"
   done
 
+  emit_event "done" :ok true
   maybe_run_adb_stop_cmd "$config" "$DRY_RUN"
 }
 

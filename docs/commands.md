@@ -41,6 +41,7 @@ $ declaroid COMMAND [OPTIONS]
 | `--no-labels, --fast` | generate-config | Skip app name resolution, use the package id instead |
 | `-j, --jobs N` | generate-config | Resolve up to N app names in parallel (default: 6) |
 | `--full` | diff, modules | Also list device apps/modules that aren't in the config, as `extra` |
+| `--json` | apply, diff, modules | Emit JSON Lines events on stdout instead of a table/log lines, see [JSON output](#json-output). Without a terminal, `FORCE_COLOR=1` or `CLICOLOR_FORCE=1` keeps the colors of the human output; `NO_COLOR` turns them off |
 | `--root-framework apatch\|magisk` | apply, modules, generate-config | Force which root framework to use instead of the config's `root.framework`/auto-detection |
 | `--abi ABI[,ABI...]` | download | CPU ABIs to pick an F-Droid build for (default: the connected device's; `apply`/`lock` use the config's `abi:`) |
 | `--fdroid-repo URL` | search, add, download | Search another F-Droid-format repo (implies `--store fdroid`); `add` writes it as the app's `fdroid_repo` |
@@ -137,6 +138,34 @@ hyperlink points at a different URL, so it can't be added as a fixed-word
 pass afterward) -- tsvtool strips escape sequences out of its input by
 default, so `render_table` always passes it `--keep-escape-sequences`
 (harmless for devices/diff, which have nothing pre-embedded to begin with).
+
+## JSON output
+
+`apply`, `diff` and `modules` take `--json` for consumers such as a web UI.
+stdout then carries only JSON Lines: one object per line, flushed as soon as
+each fact is known. Log lines become `log` events; output of external tools
+(adb, the store clients) goes to stderr. Every object has an `event` field:
+
+| Event | Fields |
+|---|---|
+| `start` | `command`, `device`, plus `full` (diff, modules), `framework` (modules), `enforce` and `dry_run` (apply) |
+| `app` (diff) | `package`, `label`, `source` (store), `status` (`installed`, `missing`, `disabled`, `unwanted`, `removed`, `extra`), `action` (`install`, `remove`, `keep`, `extra`), `installed`, `current` (the device's versionCode or `null`), `wanted` (always `null`: a read-only diff doesn't resolve the store's latest version) |
+| `module` (modules) | `name`, `id`, `version`, `enabled` (true, false, null), `state` (`installed`, `missing`, `extra`) |
+| `grant` (modules) | `package`, `uid` (or `null`), `state` (`granted`, `missing`, `uninstalled`, `extra`) |
+| `step` (apply) | `phase` (`install`, `uninstall`), `package`, `label`, `source`, `status` (`running`, then `ok` or `error`), `message` |
+| `log` | `level` (`info`, `warn`, `error`), `message` |
+| `summary` | diff: `configured`, `installed`, `missing`, `disabled`, `unwanted`, `removed`, `extra`; modules: `installed`, `missing`, `extra`, `grants_granted`, `grants_missing` |
+| `done` | `ok` (apply also `exit_code`) |
+
+`diff` covers apps only (no settings), `app` events arrive unsorted, in the
+order the device is queried. A device without root gets a `start` and an
+empty `summary` from `modules`. With several devices or `configs:`, every
+device gets its own `start` ... `summary`; `done` closes each run. Pass `--yes`
+to `apply` (there is no prompt to answer on a pipe).
+
+```console
+$ declaroid diff --json -d redfin | jq -c 'select(.event == "app" and .action == "install")'
+```
 
 ## `diff --full`: what's installed but not configured
 
