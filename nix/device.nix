@@ -185,6 +185,7 @@ in
           framework = nullOr (types.enum [
             "apatch"
             "magisk"
+            "kernelsu"
           ]) "The root framework (auto-detected when unset).";
           superkey_file = nullOr types.str ''
             APatch only: the path of a file on this machine that holds the

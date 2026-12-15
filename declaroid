@@ -302,7 +302,7 @@ ${C_BOLD}Options:${C_RESET}
                           log lines and tool output go to stderr or become log events.
                           Set FORCE_COLOR=1 (or CLICOLOR_FORCE=1) to keep colors in the
                           human output when stdout is not a terminal; NO_COLOR disables them.
-      ${C_YELLOW}--root-framework apatch|magisk${C_RESET}
+      ${C_YELLOW}--root-framework apatch|magisk|kernelsu${C_RESET}
                           (apply, modules, generate-config) Force which root framework to
                           use instead of the config's root.framework/auto-detection
       ${C_YELLOW}--store gplay|fdroid|izzyondroid|any${C_RESET}
@@ -456,7 +456,7 @@ ${C_BOLD}Config schema:${C_RESET}
     enabled: true|false                        # optional; false skips root entirely, no
                                                 # auto-detection attempted. Omit to auto-detect
                                                 # whether the device has APatch or Magisk at all.
-    framework: apatch|magisk                   # optional; which one, if you already know (skips
+    framework: apatch|magisk|kernelsu          # optional; which one, if you already know (skips
                                                 # auto-detection). --root-framework overrides both
                                                 # of these for a single invocation.
     grants: [<package id>, ...]              # optional; apps that get su. "apply" grants it
@@ -3872,8 +3872,11 @@ install_module_zip() {
     magisk)
       output="$(run_root_shell "$device" "magisk --install-module '$remote_path_esc'" 60)" || rc=$?
       ;;
+    kernelsu)
+      output="$(run_root_shell "$device" "/data/adb/ksud module install '$remote_path_esc'" 60)" || rc=$?
+      ;;
     *)
-      log_error "Unknown root framework '$framework' (expected apatch or magisk)"
+      log_error "Unknown root framework '$framework' (expected apatch, magisk or kernelsu)"
       rc=1
       ;;
   esac
@@ -7256,10 +7259,10 @@ cmd_apply() {
   done
 
   case "$cli_root_framework" in
-    ""|apatch|magisk)
+    ""|apatch|magisk|kernelsu)
       ;;
     *)
-      log_error "Invalid --root-framework value: $cli_root_framework (expected apatch or magisk)"
+      log_error "Invalid --root-framework value: $cli_root_framework (expected apatch, magisk or kernelsu)"
       return 2
       ;;
   esac
@@ -9762,10 +9765,10 @@ cmd_modules() {
   done
 
   case "$cli_framework" in
-    ""|apatch|magisk)
+    ""|apatch|magisk|kernelsu)
       ;;
     *)
-      log_error "Invalid --root-framework value: $cli_framework (expected apatch or magisk)"
+      log_error "Invalid --root-framework value: $cli_framework (expected apatch, magisk or kernelsu)"
       return 2
       ;;
   esac
@@ -10071,7 +10074,7 @@ shell_escape_single_quoted() {
   printf '%s' "${s//\'/\'\\\'\'}"
 }
 
-# Prints "apatch" or "magisk" (whichever's CLI binary is reachable through
+# Prints "apatch", "magisk", or "kernelsu" (whichever is reachable through
 # a root shell) and returns 0, or returns 1 with no output if neither is.
 # Deliberately does NOT check for the frameworks' own app packages
 # (`me.bmax.apatch`/`com.topjohnwu.magisk`) as a shortcut -- Magisk
@@ -10093,6 +10096,12 @@ detect_root_framework() {
   if [[ -n "$(run_root_shell "$device" 'command -v magisk')" ]]
   then
     printf 'magisk\n'
+    return 0
+  fi
+
+  if [[ -n "$(run_root_shell "$device" 'test -x /data/adb/ksud && echo yes')" ]]
+  then
+    printf 'kernelsu\n'
     return 0
   fi
 
@@ -10602,7 +10611,7 @@ list_root_modules() {
       list_magisk_modules "$device"
       ;;
     *)
-      log_error "Unknown root framework '$framework' (expected apatch or magisk)"
+      log_error "Unknown root framework '$framework' (expected apatch, magisk or kernelsu)"
       return 1
       ;;
   esac
@@ -10730,10 +10739,10 @@ cmd_generate_config() {
   done
 
   case "$cli_root_framework" in
-    ""|apatch|magisk)
+    ""|apatch|magisk|kernelsu)
       ;;
     *)
-      log_error "Invalid --root-framework value: $cli_root_framework (expected apatch or magisk)"
+      log_error "Invalid --root-framework value: $cli_root_framework (expected apatch, magisk or kernelsu)"
       return 2
       ;;
   esac

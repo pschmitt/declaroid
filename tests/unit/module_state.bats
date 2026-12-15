@@ -37,6 +37,15 @@ setup() {
   }
 }
 
+@test "KernelSU modules use the ksud installer" {
+  ROOT_SHELL_LOG="$BATS_TEST_TMPDIR/root_shell.log"
+  : > "$ROOT_SHELL_LOG"
+  adb() { return 0; }
+  run install_module_zip fake-device /tmp/module.zip kernelsu
+  [ "$status" -eq 0 ]
+  grep -q '/data/adb/ksud module install' "$ROOT_SHELL_LOG"
+}
+
 @test "is_module_disabled: true when the disable marker file is present" {
   ROOT_SHELL_LOG="$BATS_TEST_TMPDIR/root_shell.log"
   : > "$ROOT_SHELL_LOG"

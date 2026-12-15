@@ -68,7 +68,7 @@ root:
   enabled: true|false   # optional; false skips root entirely, no auto-detection
                          # attempted. Omit to auto-detect whether the device has
                          # APatch or Magisk at all.
-  framework: apatch|magisk  # optional; skips auto-detection if you already know.
+  framework: apatch|magisk|kernelsu  # optional; skips auto-detection if you already know.
                              # --root-framework overrides both of these, for a
                              # single invocation (also works with generate-config
                              # and apply).
