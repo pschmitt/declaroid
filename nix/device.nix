@@ -71,6 +71,11 @@ let
           defaultText = lib.literalMD "the attribute name";
           description = "Android package id.";
         };
+        rootGrant = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Grant this app root access, like adding its package to root.grants.";
+        };
         apk = mkOption {
           type = types.nullOr types.package;
           default = null;

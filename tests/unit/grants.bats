@@ -67,6 +67,49 @@ YAML
   [ "$output" = "com.example.a com.example.b com.example.c" ]
 }
 
+@test "app rootGrant adds packages to explicit grants without duplicates" {
+  cat > "$BATS_TEST_TMPDIR/c.yaml" <<'YAML'
+root:
+  grants: [com.example.a]
+apps:
+  - pkg: com.example.a
+    rootGrant: true
+  - pkg: com.example.b
+    rootGrant: true
+  - pkg: com.example.c
+    rootGrant: false
+YAML
+  grants_configured "$BATS_TEST_TMPDIR/c.yaml"
+  run grants_pkgs "$BATS_TEST_TMPDIR/c.yaml"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'com.example.a\ncom.example.b' ]
+}
+
+@test "app rootGrant alone configures grants; false alone does not" {
+  printf 'apps:\n  - pkg: com.example.a\n    rootGrant: true\n' > "$BATS_TEST_TMPDIR/c.yaml"
+  grants_configured "$BATS_TEST_TMPDIR/c.yaml"
+  [ "$(grants_pkgs "$BATS_TEST_TMPDIR/c.yaml")" = com.example.a ]
+  printf 'apps:\n  - pkg: com.example.a\n    rootGrant: false\n' > "$BATS_TEST_TMPDIR/c.yaml"
+  ! grants_configured "$BATS_TEST_TMPDIR/c.yaml"
+}
+
+@test "an app override replaces an imported rootGrant" {
+  cat > "$BATS_TEST_TMPDIR/base.yaml" <<'YAML'
+apps:
+  - pkg: com.example.a
+    rootGrant: true
+YAML
+  cat > "$BATS_TEST_TMPDIR/c.yaml" <<'YAML'
+imports: [base.yaml]
+apps:
+  - pkg: com.example.a
+    rootGrant: false
+YAML
+  local resolved
+  resolved="$(resolve_config "$BATS_TEST_TMPDIR/c.yaml")"
+  ! grants_configured "$resolved"
+}
+
 @test "apatch_package_config_render: grants, adds and keeps other columns" {
   local content=$'pkg,exclude,allow,uid,to_uid,sctx\nold.app,1,0,10009,0,u:r:x:s0\nkeep.app,0,1,10010,0,u:r:magisk:s0'
 

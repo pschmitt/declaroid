@@ -57,6 +57,7 @@ let
       "com.example.dropped".enable = false;
       "org.example.mine" = {
         name = "Mine";
+        rootGrant = true;
         store = "github";
         repo = "example/mine";
         inherit apk;
@@ -129,6 +130,7 @@ assert
     "org.example.mine"
   ];
 assert (lib.head config.apps).state.installed == false;
+assert (lib.findFirst (app: app.pkg == "org.example.mine") null config.apps).rootGrant;
 assert map (m: m.id) config.modules == [ "magic_mount_rs" ];
 assert !(config ? yamlImports || config ? lockPath || config ? build);
 assert phone.config.build.apks == { "org.example.mine" = apk; };
@@ -148,6 +150,12 @@ assert
   );
 # Typed options and conflicting definitions fail the evaluation.
 assert fails { settings.charging_limit = 150; };
+assert fails {
+  apps."org.example.invalid" = {
+    name = "Invalid";
+    rootGrant = "yes";
+  };
+};
 assert fails { settings.clock = "25h"; };
 assert fails {
   imports = [ { store = "fdroid"; } ];

@@ -6181,12 +6181,12 @@ MAGISK_POLICY_ALLOW=2
 # True when the config has a root.grants key at all (an empty list counts:
 # together with --enforce it revokes every grant).
 grants_configured() {
-  [[ "$(yq -r '.root.grants != null' "$1")" == true ]]
+  [[ "$(yq -r '(.root.grants != null) or ([.apps[]? | select(.rootGrant == true)] | length > 0)' "$1")" == true ]]
 }
 
 # The configured packages, one per line.
 grants_pkgs() {
-  yq -r '(.root.grants // [])[]' "$1"
+  yq -r '[(.root.grants // [])[], (.apps[]? | select(.rootGrant == true) | .pkg)] | unique | .[]' "$1"
 }
 
 # Prints the uid of $pkg for $user (empty when it is not installed).

@@ -137,6 +137,19 @@ root:
     - com.example.automation
 ```
 
+Alternatively, set `rootGrant: true` on an app entry (or `rootGrant = true;`
+in the Nix configuration). The app's package is combined with `root.grants`,
+with duplicates removed. `rootGrant: false` does not override an explicit entry
+in `root.grants`; with `--enforce`, an otherwise unlisted grant is revoked.
+App import overrides and device conditions are resolved before collecting grants.
+
+```nix
+apps."com.example.terminal" = {
+  name = "Terminal";
+  rootGrant = true;
+};
+```
+
 - Idempotent: an app that already has su (with its current uid, which
   declaroid looks up with `pm list packages -U` at apply time) is left alone.
 - Grants that are not in the list are never touched, so apps granted by hand
