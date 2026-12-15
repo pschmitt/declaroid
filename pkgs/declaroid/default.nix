@@ -22,6 +22,7 @@
   unzip,
   sqlite,
   fzf,
+  kernelsu-policy,
 }:
 
 stdenvNoCC.mkDerivation {
@@ -43,7 +44,11 @@ stdenvNoCC.mkDerivation {
 
     install -Dm755 declaroid "$out/bin/declaroid"
     installShellCompletion --zsh completions/_declaroid
-    wrapProgram "$out/bin/declaroid" \
+    wrapProgram "$out/bin/declaroid" ${
+      lib.optionalString (
+        kernelsu-policy != null
+      ) ''--set-default DECLAROID_KERNELSU_HELPER "${kernelsu-policy}/bin/kernelsu-policy"''
+    } \
       --prefix PATH : ${
         lib.makeBinPath [
           android-tools

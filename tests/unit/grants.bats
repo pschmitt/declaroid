@@ -90,7 +90,7 @@ YAML
   grants_configured "$BATS_TEST_TMPDIR/c.yaml"
   [ "$(grants_pkgs "$BATS_TEST_TMPDIR/c.yaml")" = com.example.a ]
   printf 'apps:\n  - pkg: com.example.a\n    rootGrant: false\n' > "$BATS_TEST_TMPDIR/c.yaml"
-  ! grants_configured "$BATS_TEST_TMPDIR/c.yaml"
+  run ! grants_configured "$BATS_TEST_TMPDIR/c.yaml"
 }
 
 @test "an app override replaces an imported rootGrant" {
@@ -107,7 +107,7 @@ apps:
 YAML
   local resolved
   resolved="$(resolve_config "$BATS_TEST_TMPDIR/c.yaml")"
-  ! grants_configured "$resolved"
+  run ! grants_configured "$resolved"
 }
 
 @test "apatch_package_config_render: grants, adds and keeps other columns" {
@@ -175,12 +175,30 @@ YAML
   [ ! -s "$BATS_TEST_TMPDIR/policies" ]
 }
 
-@test "sync_grants: KernelSU is reported and skipped" {
+@test "sync_grants: KernelSU grants and revokes requested profiles" {
+  printf 'com.example.b 10002\n' > "$BATS_TEST_TMPDIR/ksu"
+  kernelsu_policy() {
+    case "$2" in
+      list) cat "$BATS_TEST_TMPDIR/ksu" ;;
+      grant) printf '%s %s\n' "$4" "$3" >> "$BATS_TEST_TMPDIR/ksu" ;;
+      revoke) sed -i "/^$4 $3\$/d" "$BATS_TEST_TMPDIR/ksu" ;;
+    esac
+  }
   printf 'root:\n  grants: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
-
-  run sync_grants "$BATS_TEST_TMPDIR/c.yaml" dev kernelsu 0 "" "" 1
+  run sync_grants "$BATS_TEST_TMPDIR/c.yaml" dev kernelsu 0 "" 1 1
   [ "$status" -eq 0 ]
-  [[ "$output" == *"KernelSU"* ]]
+  [ "$(cat "$BATS_TEST_TMPDIR/ksu")" = 'com.example.a 10001' ]
+}
+
+@test "sync_grants: KernelSU does not mutate when allowlist reading fails" {
+  kernelsu_policy() {
+    [[ "$2" == list ]] && return 1
+    printf 'unexpected mutation\n' >> "$BATS_TEST_TMPDIR/log"
+  }
+  printf 'root:\n  grants: [com.example.a]\n' > "$BATS_TEST_TMPDIR/c.yaml"
+  run sync_grants "$BATS_TEST_TMPDIR/c.yaml" dev kernelsu 0 "" 1 1
+  [ "$status" -ne 0 ]
+  run ! grep -q 'unexpected mutation' "$BATS_TEST_TMPDIR/log"
 }
 
 @test "sync_grants: APatch without a superkey asks for a reboot" {

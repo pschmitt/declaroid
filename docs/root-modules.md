@@ -168,7 +168,14 @@ How each framework is applied:
 | --- | --- | --- |
 | Magisk | `policies` table of its database, edited with `magisk --sqlite` | at once (the daemon reads the table on every su request); an existing row keeps its logging/notification settings |
 | APatch | `/data/adb/ap/package_config` (CSV `pkg,exclude,allow,uid,to_uid,sctx`) | after a reboot, or at once with `root.superkey_file` (below). Other columns of an existing line (`exclude`, `sctx`) are kept; a revoked app's line stays with `allow=0`, which only a reboot applies |
-| KernelSU | kernel allowlist, set by its manager | not supported: `ksud` has no command to grant root, so `apply` warns and skips (untested, no device) |
+| KernelSU | kernel allowlist, set through its manager-only API | at once, with KernelSU UAPI version 7 on arm64; other versions fail without changes |
+
+KernelSU needs a Linux host, its standard manager package installed and ADB shell already
+granted root. Declaroid runs its bundled arm64 helper as the manager UID and
+verifies each change against the live allowlist. It requires the official
+KernelSU UAPI version 7 and does not support renamed managers or other Android
+architectures. The existing grant to the ADB shell must be included when using
+`--enforce`, or Declaroid can lose its own root access.
 
 ### Applying APatch grants without a reboot (`root.superkey_file`)
 

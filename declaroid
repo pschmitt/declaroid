@@ -6171,9 +6171,8 @@ sync_xposed_modules() {
 # boot; apd's own live sync needs the superkey, which declaroid does not
 # have, so a change there applies after the next reboot. Magisk keeps them
 # in the `policies` table of its database, which its daemon reads on every
-# su request, so a change applies at once (`magisk --sqlite`). KernelSU has
-# no CLI to grant root (the manager sets the allowlist through the kernel),
-# so declaroid reports it and skips.
+# su request, so a change applies at once (`magisk --sqlite`). KernelSU
+# uses a manager-only kernel API, accessed by the bundled policy helper.
 APATCH_PACKAGE_CONFIG=/data/adb/ap/package_config
 APATCH_SU_CONTEXT=u:r:magisk:s0
 MAGISK_POLICY_ALLOW=2
@@ -6214,13 +6213,45 @@ grants_framework() {
   fi
 
   if [[ -z "$cli_framework" && "$(yq -r '.root.enabled == false' "$config")" != true \
-    && -n "$(run_root_shell "$device" 'command -v ksud')" ]]
+    && -n "$(run_root_shell "$device" 'test -x /data/adb/ksud && echo yes')" ]]
   then
     printf 'kernelsu\n'
     return 0
   fi
 
   return 1
+}
+
+# Execute the version-checked static helper as the installed manager's UID.
+kernelsu_policy() {
+  local device="$1" action="$2" uid="${3:-}" pkg="${4:-}"
+  local manager helper="${DECLAROID_KERNELSU_HELPER:-}" remote="/data/local/tmp/declaroid-ksu-$$" result rc=0 helper_args=""
+  local protected="/data/adb/.declaroid-ksu-$$"
+  manager="$(grants_pkg_uid "$device" 0 me.weishu.kernelsu)"
+  if [[ ! "$manager" =~ ^[0-9]+$ || ! -x "$helper" ]]
+  then
+    log_error "KernelSU manager or policy helper unavailable on $device"
+    return 1
+  fi
+  if [[ "$action" != list && ( ! "$uid" =~ ^[0-9]+$ || ! "$pkg" =~ ^[a-zA-Z0-9_.]+$ ) ]]
+  then
+    log_error "Invalid KernelSU package or uid"
+    return 1
+  fi
+  if ! adb -s "$device" push "$helper" "$remote" </dev/null >/dev/null 2>&1
+  then
+    log_error "Failed to copy KernelSU helper to $device"
+    return 1
+  fi
+  [[ "$action" == list ]] || helper_args="'$uid' '$pkg'"
+  result="$(run_root_shell "$device" "cp '$remote' '$protected' && chmod 700 '$protected' && '$protected' '$manager' '$action' $helper_args; status=\$?; rm -f '$protected'; exit \$status")" || rc=$?
+  adb -s "$device" shell "rm '$remote'" </dev/null >/dev/null 2>&1 || :
+  if [[ $rc -ne 0 ]]
+  then
+    log_error "KernelSU policy $action failed on $device"
+    return 1
+  fi
+  printf '%s\n' "$result"
 }
 
 # Prints the su grants on $device, one row per entry: pkg, uid, allow (1/0),
@@ -6234,6 +6265,14 @@ grants_current_rows() {
   local _exclude _to_uid _sctx
 
   case "$framework" in
+    kernelsu)
+      content="$(kernelsu_policy "$device" list)" || return 1
+      while read -r pkg uid
+      do
+        [[ -n "$pkg" && "$uid" =~ ^[0-9]+$ ]] || continue
+        printf '%s%s%s%s1\n' "$pkg" "$ROW_SEP" "$uid" "$ROW_SEP"
+      done <<< "$content"
+      ;;
     apatch)
       content="$(run_root_shell "$device" "cat $APATCH_PACKAGE_CONFIG")"
       while IFS=, read -r pkg _exclude allow uid _to_uid _sctx
@@ -6432,11 +6471,7 @@ sync_grants() {
   grants_configured "$config" || return 0
 
   case "$framework" in
-    apatch|magisk)
-      ;;
-    kernelsu)
-      log_warn "KernelSU has no CLI to grant root (use its manager), skipping root.grants on $device"
-      return 0
+    apatch|magisk|kernelsu)
       ;;
     *)
       log_ok "Root not enabled/detected on $device, skipping root.grants"
@@ -6458,7 +6493,9 @@ sync_grants() {
   superkey_file="$(yq -r '.root.superkey_file // ""' "$config")"
   superkey_file="${superkey_file/#\~\//$HOME/}"
 
-  mapfile -t current < <(grants_current_rows "$device" "$framework" "$user")
+  local current_output
+  current_output="$(grants_current_rows "$device" "$framework" "$user")" || return 1
+  mapfile -t current <<< "$current_output"
   for row in "${current[@]}"
   do
     [[ -z "$row" ]] && continue
@@ -6559,6 +6596,17 @@ sync_grants() {
   fi
 
   case "$framework" in
+    kernelsu)
+      for pkg in "${grant_order[@]}"
+      do
+        kernelsu_policy "$device" grant "${to_grant[$pkg]}" "$pkg" >/dev/null || failures=$((failures + 1))
+      done
+      for row in "${revoke_rows[@]}"
+      do
+        IFS="$ROW_SEP" read -r pkg uid allow <<< "$row"
+        kernelsu_policy "$device" revoke "$uid" "$pkg" >/dev/null || failures=$((failures + 1))
+      done
+      ;;
     apatch)
       local old_content new_content revoke_flag=""
       [[ ${#revoke_rows[@]} -gt 0 ]] && revoke_flag=1
@@ -6613,7 +6661,8 @@ sync_grants() {
   esac
 
   # Read it back.
-  mapfile -t current < <(grants_current_rows "$device" "$framework" "$user")
+  current_output="$(grants_current_rows "$device" "$framework" "$user")" || return 1
+  mapfile -t current <<< "$current_output"
   have_allow=()
   have_uid=()
   for row in "${current[@]}"
@@ -9754,7 +9803,7 @@ cmd_modules() {
       continue
     fi
 
-    if ! framework="$(resolve_root_framework "$device_config" "$cli_framework" "$DEVICE_SERIAL")"
+    if ! framework="$(grants_framework "$device_config" "$cli_framework" "$DEVICE_SERIAL")"
     then
       log_ok "Root not enabled/detected on $DEVICE_SERIAL"
       if [[ -n "$JSON_EVENTS" ]]
@@ -10549,7 +10598,7 @@ list_root_modules() {
     apatch)
       list_apatch_modules "$device"
       ;;
-    magisk)
+    magisk|kernelsu)
       list_magisk_modules "$device"
       ;;
     *)

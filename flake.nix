@@ -30,7 +30,19 @@
           pkgs = import nixpkgs { inherit system; };
           gplaydl = pkgs.python3Packages.callPackage ./pkgs/gplaydl { };
           gplay-cli = pkgs.callPackage ./pkgs/gplay-cli { };
-          declaroid = pkgs.callPackage ./pkgs/declaroid { inherit gplaydl gplay-cli; };
+          kernelsu-policy =
+            if pkgs.stdenv.hostPlatform.isDarwin then
+              null
+            else
+              pkgs.pkgsCross.aarch64-multiplatform.pkgsStatic.stdenv.mkDerivation {
+                pname = "declaroid-kernelsu-policy";
+                version = "0.1.0";
+                src = ./kernelsu-policy.c;
+                dontUnpack = true;
+                buildPhase = "$CC -static -O2 -Wall -Wextra -Werror $src -o kernelsu-policy";
+                installPhase = "install -Dm755 kernelsu-policy $out/bin/kernelsu-policy";
+              };
+          declaroid = pkgs.callPackage ./pkgs/declaroid { inherit gplaydl gplay-cli kernelsu-policy; };
         in
         {
           inherit gplaydl gplay-cli declaroid;
