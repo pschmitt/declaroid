@@ -45,12 +45,12 @@ setup() {
 @test "dedupe_matched_devices: two connections to the same real device collapse to one" {
   # Mirrors a real, confirmed case: 10.5.0.159:35036 (raw IP) and
   # mi-pad-4.lan:35036 (mDNS hostname) are simultaneously open connections
-  # to the identical physical tablet -- both report ro.serialno=dcd9de41.
+  # to the identical physical tablet -- both report ro.serialno=deadbeef.
   # shellcheck disable=SC2329
   adb() {
     case "$*" in
-      *"-s 10.5.0.159:35036 shell getprop ro.serialno"*) printf 'dcd9de41\n' ;;
-      *"-s mi-pad-4.lan:35036 shell getprop ro.serialno"*) printf 'dcd9de41\n' ;;
+      *"-s 10.5.0.159:35036 shell getprop ro.serialno"*) printf 'deadbeef\n' ;;
+      *"-s mi-pad-4.lan:35036 shell getprop ro.serialno"*) printf 'deadbeef\n' ;;
     esac
   }
 

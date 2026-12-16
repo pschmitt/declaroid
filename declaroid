@@ -845,7 +845,7 @@ prompt_pick_device() {
 # simultaneously reachable through more than one such endpoint (e.g. a raw
 # IP and a mDNS `.lan` hostname, both open at once to the same tablet --
 # confirmed live: `getprop ro.serialno` returned the identical value,
-# "dcd9de41", for both `10.5.0.159:35036` and `mi-pad-4.lan:35036`), which
+# "deadbeef", for both `10.5.0.159:35036` and `mi-pad-4.lan:35036`), which
 # `adb devices -l` has no way to express -- it just lists every open
 # connection as if it were its own independent device. `ro.serialno` is
 # tried first (set on every real device tested); `ro.boot.serialno` is a

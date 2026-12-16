@@ -623,7 +623,7 @@ install, quick start and the docs table; details go to `docs/`.
   (e.g. `<android-device>`, the codename) had no way to know they're the same
   physical unit. `getprop ro.serialno`/`ro.boot.serialno` against each
   confirmed the real fix target: both endpoints returned the identical
-  `dcd9de41`. `real_device_serial`/`dedupe_matched_devices` resolve and
+  `deadbeef`. `real_device_serial`/`dedupe_matched_devices` resolve and
   collapse duplicates by that value, called from `resolve_devices` only
   once `${#matched[@]} -gt 1` -- the getprop round trip is pure overhead in
   the single-match case, the overwhelming majority of real invocations, so
