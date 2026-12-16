@@ -348,6 +348,8 @@ both ways at once shows up as two, until this de-dup by actual hardware
 serial via getprop). If that leaves exactly one, it's used with no further
 prompting; otherwise declaroid errors out unless --bulk/--all-devices/--all
 is given, in which case every match is used.
+With a meta-config (\`configs:\`), an explicit --device/\$TARGET_DEVICE runs only
+the listed configs whose own device: matches that device.
 If nothing resolves at all, you'll be prompted to pick from connected
 devices (or, with --bulk, every connected device is used).
 
@@ -5946,6 +5948,70 @@ strip_config_flag() {
   done
 }
 
+# Filters -d/--device VALUE pairs out of an argv (passed as "$@"), printing
+# what's left one arg per line -- the counterpart of strip_config_flag, used
+# by run_meta_config to pin each leaf to the one resolved device serial.
+strip_device_flag() {
+  while [[ $# -gt 0 ]]
+  do
+    case "$1" in
+      -d|--device)
+        shift 2
+        ;;
+      *)
+        printf '%s\n' "$1"
+        shift
+        ;;
+    esac
+  done
+}
+
+# Prints the value of the last -d/--device in an argv ("$@"), or nothing.
+get_device_flag() {
+  local value=""
+  while [[ $# -gt 0 ]]
+  do
+    case "$1" in
+      -d|--device)
+        value="${2:-}"
+        shift 2
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+  printf '%s\n' "$value"
+}
+
+# True (rc 0) if $leaf's own `device:` matches one of the given
+# build_searchable strings ($2...), by the exact rule --device uses (a
+# case-insensitive substring of serial/usb/product/model/codename). A leaf
+# without a `device:` never matches.
+leaf_targets_device() {
+  local leaf="$1"
+  shift
+  local want searchable
+  want="$(yq -r '.device // ""' "$leaf" 2>/dev/null)"
+  [[ -z "$want" || "$want" == null ]] && return 1
+  for searchable in "$@"
+  do
+    if [[ "${searchable,,}" == *"${want,,}"* ]]
+    then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Prints the build_searchable string of the connected device $1.
+meta_device_searchable() {
+  local serial="$1"
+  local line
+  line="$(list_device_lines | awk -v s="$serial" '$1 == s')"
+  build_searchable "${line:-$serial}"
+}
+
 # Runs $fn (cmd_apply/cmd_uninstall/cmd_diff/cmd_modules) once per leaf
 # config listed (possibly transitively, via nested configs:) in $config's
 # own `configs:` -- called only after the caller has already confirmed
@@ -5997,10 +6063,65 @@ run_meta_config() {
   local -a filtered_args
   mapfile -t filtered_args < <(strip_config_flag "${orig_args[@]}")
 
+  # An explicit target device (-d/--device, else $TARGET_DEVICE) overrides
+  # every leaf's own `device:`, so forwarding it blindly would evaluate every
+  # device's config against the one phone. Resolve the connected device(s)
+  # once and run, per device, only the leaves whose own `device:` matches it.
+  local query bulk="" a
+  query="$(get_device_flag "${orig_args[@]}")"
+  query="${query:-${TARGET_DEVICE:-}}"
+  for a in "${orig_args[@]}"
+  do
+    [[ "$a" == --bulk || "$a" == --all-devices || "$a" == --all ]] && bulk=1
+  done
+
+  local leaf overall_rc=0
+  if [[ -n "$query" ]]
+  then
+    local -a serials
+    mapfile -t serials < <(resolve_devices "$query" "" "$bulk") || return 1
+    if [[ ${#serials[@]} -eq 0 || -z "${serials[0]}" ]]
+    then
+      return 1
+    fi
+
+    local -a base_args
+    mapfile -t base_args < <(strip_device_flag "${filtered_args[@]}")
+
+    local serial searchable ran
+    for serial in "${serials[@]}"
+    do
+      searchable="$(meta_device_searchable "$serial")"
+      ran=""
+      for leaf in "${leaf_configs[@]}"
+      do
+        if ! leaf_targets_device "$leaf" "$searchable"
+        then
+          if [[ -z "$(yq -r '.device // ""' "$leaf" 2>/dev/null)" ]]
+          then
+            log_warn "Skipping $leaf: no device: set, cannot tell whether it targets '$query'"
+          fi
+          continue
+        fi
+        ran=1
+        if ! "$fn" -c "$leaf" "${base_args[@]}" -d "$serial"
+        then
+          overall_rc=1
+        fi
+      done
+      if [[ -z "$ran" ]]
+      then
+        log_error "no config in $config targets device '$query' ($searchable)"
+        overall_rc=1
+      fi
+    done
+
+    return "$overall_rc"
+  fi
+
   # Each leaf's own resolve_or_dispatch_config call prints the "=== Config:
   # $leaf ===" banner itself (see its comment) -- no need to duplicate it
   # here.
-  local leaf overall_rc=0
   for leaf in "${leaf_configs[@]}"
   do
     if ! "$fn" -c "$leaf" "${filtered_args[@]}"

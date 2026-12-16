@@ -134,3 +134,87 @@ fake_cmd_records_meta_source() {
   [ "${lines[2]}" = "-d" ]
   [ "${lines[3]}" = "foo" ]
 }
+
+# Explicit-device dispatch: a connected device "SER1" with codename devA
+# (leaf_a) must only ever run leaf_a, never leaf_b (devB).
+fake_adb_one_device() {
+  adb() {
+    if [[ "$1" == devices ]]
+    then
+      printf 'List of devices attached\n'
+      printf 'SER1 device usb:1-1 product:prodA model:ModelA device:devA transport_id:1\n'
+    fi
+  }
+}
+
+fake_cmd_log_all() {
+  printf '%s\n' "$*" >> "$FAKE_CMD_LOG"
+}
+
+@test "run_meta_config: -d runs only the leaf whose device: matches, pinned to the serial" {
+  fake_adb_one_device
+  FAKE_CMD_LOG="$BATS_TEST_TMPDIR/fake_cmd.log"
+  : > "$FAKE_CMD_LOG"
+  export FAKE_CMD_LOG
+
+  run run_meta_config fake_cmd_log_all "$(fixture meta_configs/meta.yaml)" -y -d modela
+  [ "$status" -eq 0 ]
+
+  local -a calls
+  mapfile -t calls < "$FAKE_CMD_LOG"
+  [ "${#calls[@]}" -eq 1 ]
+  [[ "${calls[0]}" == "-c "*"leaf_a.yaml -y -d SER1" ]]
+}
+
+@test "run_meta_config: \$TARGET_DEVICE is treated like -d" {
+  fake_adb_one_device
+  FAKE_CMD_LOG="$BATS_TEST_TMPDIR/fake_cmd.log"
+  : > "$FAKE_CMD_LOG"
+  export FAKE_CMD_LOG
+
+  TARGET_DEVICE=SER1 run run_meta_config fake_cmd_log_all "$(fixture meta_configs/meta.yaml)"
+  [ "$status" -eq 0 ]
+
+  local -a calls
+  mapfile -t calls < "$FAKE_CMD_LOG"
+  [ "${#calls[@]}" -eq 1 ]
+  [[ "${calls[0]}" == "-c "*"leaf_a.yaml -d SER1" ]]
+}
+
+@test "run_meta_config: errors when no leaf targets the connected device" {
+  adb() {
+    if [[ "$1" == devices ]]
+    then
+      printf 'List of devices attached\n'
+      printf 'SER9 device usb:1-1 product:p model:M device:other transport_id:1\n'
+    fi
+  }
+  FAKE_CMD_LOG="$BATS_TEST_TMPDIR/fake_cmd.log"
+  : > "$FAKE_CMD_LOG"
+  export FAKE_CMD_LOG
+
+  run run_meta_config fake_cmd_log_all "$(fixture meta_configs/meta.yaml)" -d SER9
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no config in"*"targets device 'SER9'"* ]]
+  [ ! -s "$FAKE_CMD_LOG" ]
+}
+
+@test "run_meta_config: without an explicit device every leaf runs unpinned" {
+  FAKE_CMD_LOG="$BATS_TEST_TMPDIR/fake_cmd.log"
+  : > "$FAKE_CMD_LOG"
+  export FAKE_CMD_LOG
+  unset TARGET_DEVICE
+
+  run run_meta_config fake_cmd_log_all "$(fixture meta_configs/meta.yaml)" -y
+  [ "$status" -eq 0 ]
+  [ "$(wc -l < "$FAKE_CMD_LOG")" -eq 2 ]
+}
+
+@test "strip_device_flag / get_device_flag" {
+  run strip_device_flag -y -d foo --enforce --device bar
+  [ "${lines[0]}" = "-y" ]
+  [ "${lines[1]}" = "--enforce" ]
+  [ "${#lines[@]}" -eq 2 ]
+  run get_device_flag -y -d foo
+  [ "$output" = "foo" ]
+}

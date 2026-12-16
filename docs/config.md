@@ -175,15 +175,29 @@ configs:
 $ declaroid apply -c all.yaml
 ```
 
-Every other CLI flag you pass (`-y`, `--enforce`, `-v`, `-d`, ...) is
-forwarded to every listed config unchanged -- `-c`/`--config` itself is the
-only one that's per-leaf. A config with `configs:` must not also set
+Every other CLI flag you pass (`-y`, `--enforce`, `-v`, ...) is forwarded to
+every listed config unchanged -- `-c`/`--config` itself is the only one
+that's per-leaf. `-d`/`--device` (or `$TARGET_DEVICE`) is the exception, see
+below. A config with `configs:` must not also set
 `apps:`/`device:` of its own -- it's purely a fan-out list, never merged
 with anything, so mixing the two is rejected as a config error rather than
 silently picking one. Paths are relative to the file that references them,
 same as `imports:`; a listed config may itself be another meta-config
 (resolved recursively), and a cycle is detected and rejected the same way
 `imports:` cycles are.
+
+**Explicit device.** `--device` overrides a leaf's own `device:`, so passing
+it to every leaf would evaluate every device's config against the one phone.
+Instead, when `-d`/`--device` or `$TARGET_DEVICE` is given, declaroid resolves
+the connected device(s) once (same matching and `--bulk` rules as above) and
+runs only the leaves whose own `device:` matches that device (case-insensitive
+substring of its serial, USB path, product, model or codename), pinned to its
+serial. Leaves without a `device:` are skipped with a warning, since there is
+no telling whether they belong to it. If no leaf matches, the run fails with
+`no config in <meta> targets device '<query>'`. With `--bulk` each matched
+device gets only its own leaf. Without an explicit device every leaf runs
+against its own `device:`, as before. The `=== Config: ... ===` banner shows
+the leaves actually run.
 
 One listed config failing (a device that's not connected, a download that
 errors out, ...) does not stop the rest from running -- every leaf always
