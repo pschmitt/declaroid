@@ -51,6 +51,8 @@ install, quick start and the docs table; details go to `docs/`.
 - Test against a real adb device when touching install/uninstall/cache
   logic, not just `--dry-run` -- `--dry-run` does not exercise the actual
   download/cache/install code paths and has previously let bugs through.
+  Real test devices are reachable through adbhub (`adbhub devices`,
+  `adbhub connect DEV`, which prints the serial for `--device`/`adb -s`).
   Specifically: `--dry-run` never exposed either of the two bugs below --
   both only showed up on a real `apply`.
 - **Per-app data flows through `CURRENT_NAME`/`CURRENT_PKG`/`CURRENT_STORE`/
@@ -859,7 +861,7 @@ install, quick start and the docs table; details go to `docs/`.
   theoretical risk.** `resolve_devices`'s own return value is captured via
   `$(...)` by every caller (see the "log to stderr, data to stdout" rule
   above) -- `start_cmd` is an arbitrary, user-supplied shell command, and a
-  real one (`zhj adb::connect <host>`, which calls out to a Home
+  real one (an ad-hoc wireless-adb helper that calls out to a Home
   Assistant/Tasker intent) printed a stray JSON `[]` to stdout as a side
   effect. Without the redirect, that line silently became part of the
   "connected device" list this function returns, and the device serial
@@ -878,9 +880,9 @@ install, quick start and the docs table; details go to `docs/`.
   exactly the same way it would without one configured, just slower by
   however long the command takes. Deliberately just an arbitrary shell
   string, not a structured "connect to host:port" field -- real-world
-  start commands vary (plain `adb connect host:port`, `zhj adb::connect
-  <host>` which itself nmap-scans for the currently-listening port *and*
-  can trigger a Home Assistant/Tasker intent to enable wireless adb first),
+  start commands vary (plain `adb connect host:port`, `adbhub connect DEV`
+  which resolves the device wherever it is attached and enables wireless
+  adb first when needed),
   and trying to model that structurally would just end up re-inventing
   shell.
 - `enforce: true` in the config and `--enforce` on the CLI OR together in

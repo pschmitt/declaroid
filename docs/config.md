@@ -268,12 +268,12 @@ resolution is retried exactly once more:
 
 ```yaml
 adb:
-  start_cmd: "zhj adb::connect px5.lan"
+  start_cmd: "adbhub connect px5"
 ```
 
 Useful for a wireless-adb device that isn't reliably already connected --
-`start_cmd` can be anything (`adb connect host:port`, a wrapper script, a
-Home Assistant/Tasker trigger to enable wireless adb first, ...). No further
+`start_cmd` can be anything (`adbhub connect DEV`, which puts a device on
+this host's adb server wherever it is attached, a wrapper script, ...). No further
 retries beyond the one: if it still doesn't resolve, this fails the same way
 it would without a `start_cmd` configured at all.
 
@@ -283,9 +283,9 @@ wireless adb again afterward:
 
 ```yaml
 adb:
-  start_cmd: "zhj adb::connect px5.lan"
+  start_cmd: "adbhub connect px5"
   auto_stop: true
-  stop_cmd: "adb disconnect px5.lan:5555"
+  stop_cmd: "adb disconnect <serial>"
 ```
 
 Applies to `apply`, `uninstall`, `diff`, and `modules` -- whichever command
