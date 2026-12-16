@@ -22,6 +22,7 @@
   unzip,
   sqlite,
   fzf,
+  nix,
   kernelsu-policy,
 }:
 
@@ -74,6 +75,12 @@ stdenvNoCC.mkDerivation {
           sqlite
           fzf
         ]
+      } \
+      --suffix PATH : ${
+        # Builds the APK bundle (`bundle: <flake>#<attr>`). A suffix, so the
+        # host's own nix (its version and settings) wins where there is one,
+        # e.g. in a shell; services such as adbhub's have none on PATH.
+        lib.makeBinPath [ nix ]
       }
 
     runHook postInstall
