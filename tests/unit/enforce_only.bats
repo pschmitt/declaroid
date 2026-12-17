@@ -139,3 +139,72 @@ setup() {
   [ "$(printf '%s\n' "$output" | awk -F'\t' '$4=="extra"{print $2}')" = "com.example.extra3" ]
   [ "$(printf '%s\n' "$output" | awk -F'\t' '$4=="kept"{print $2}' | sort | paste -sd,)" = "com.example.extra,com.example.extra2" ]
 }
+
+@test "parse_only_phases: kinds map to phases, update is the install pass" {
+  local -A ONLY_PHASES=()
+  parse_only_phases "install,remove"
+  [ -n "${ONLY_PHASES[install]:-}" ]
+  [ -n "${ONLY_PHASES[remove]:-}" ]
+  [ -z "${ONLY_PHASES[modules]:-}" ]
+
+  ONLY_PHASES=()
+  parse_only_phases "update"
+  [ -n "${ONLY_PHASES[install]:-}" ]
+  [ -z "${ONLY_PHASES[update]:-}" ]
+
+  ONLY_PHASES=()
+  parse_only_phases "enforce,settings,modules,grants"
+  [ "${#ONLY_PHASES[@]}" -eq 4 ]
+}
+
+@test "parse_only_phases: an unknown kind is rejected" {
+  local -A ONLY_PHASES=()
+  run parse_only_phases "install,reboot"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Invalid --only part: reboot"* ]]
+}
+
+@test "phase_on: everything runs without --only, only the listed parts with it" {
+  # shellcheck disable=SC2034 # read by phase_on via dynamic scope
+  local only_given=""
+  local -A ONLY_PHASES=()
+  phase_on install
+  phase_on modules
+
+  # shellcheck disable=SC2034 # read by phase_on
+  only_given=1
+  ONLY_PHASES[remove]=1
+  phase_on remove
+  run phase_on install
+  [ "$status" -eq 1 ]
+  run phase_on modules
+  [ "$status" -eq 1 ]
+}
+
+@test "filter_rows_to_packages: --packages narrows a plan, no list leaves it alone" {
+  local -a rows=($'A\tcom.a\tgplay' $'B\tcom.b\tgplay' $'C\tcom.c\tfdroid')
+  local -A ONLY_PACKAGES=()
+  filter_rows_to_packages rows
+  [ "${#rows[@]}" -eq 3 ]
+
+  ONLY_PACKAGES[com.b]=1
+  ONLY_PACKAGES[com.c]=1
+  filter_rows_to_packages rows
+  [ "${#rows[@]}" -eq 2 ]
+  [[ "${rows[0]}" == $'B\tcom.b'* ]]
+  [[ "${rows[1]}" == $'C\tcom.c'* ]]
+
+  # shellcheck disable=SC2034 # read by filter_rows_to_packages
+  ONLY_PACKAGES=([com.zzz]=1)
+  filter_rows_to_packages rows
+  [ "${#rows[@]}" -eq 0 ]
+}
+
+@test "cmd_apply: --only and --packages reject bad values before touching a device" {
+  run cmd_apply --only install,bogus
+  [ "$status" -eq 2 ]
+  run cmd_apply --packages 'com.a;x'
+  [ "$status" -eq 2 ]
+  run cmd_apply --only
+  [ "$status" -eq 2 ]
+}

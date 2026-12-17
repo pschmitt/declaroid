@@ -34,7 +34,7 @@ adb() {
   run jq -r 'select(.package == "com.example.extra") | .action' "$OUT"
   [ "$output" = "extra" ]
   run jq -c 'select(.event == "summary")' "$OUT"
-  [ "$output" = '{"event":"summary","configured":4,"installed":1,"missing":1,"disabled":1,"unwanted":0,"removed":1,"extra":1}' ]
+  [ "$output" = '{"event":"summary","configured":4,"installed":1,"missing":1,"disabled":1,"unwanted":0,"removed":1,"extra":1,"kept":0}' ]
 }
 
 @test "modules_rows_to_events: modules, grants and a summary" {

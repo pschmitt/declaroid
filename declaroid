@@ -290,6 +290,13 @@ ${C_BOLD}Options:${C_RESET}
                           \`niks3 push --stdin\` (warns if niks3 is not on the PATH)
       ${C_YELLOW}--enforce${C_RESET}           (apply only) Also uninstall device apps that aren't in the config
                           (prompts once per device; see -y below)
+      ${C_YELLOW}--only KIND,...${C_RESET}     (apply only) Run just these parts of apply, nothing else: install, update
+                          (the same pass as install), remove (the apps the config marks for removal),
+                          enforce (remove the unconfigured apps; all of them, or those of
+                          --enforce-only), settings, modules, grants. \`--remove-only\` is
+                          \`--only remove\`. Without --only everything runs
+      ${C_YELLOW}--packages PKG,...${C_RESET}  (apply only) Restrict install, remove and enforce to these packages
+                          (a subset of the plan). \`keep:\` is respected
       ${C_YELLOW}--no-enforce${C_RESET}        (apply only) Ignore the config's \`enforce: true\`: remove nothing
                           that isn't configured, even without --enforce on the command line
       ${C_YELLOW}--enforce-only PKG,...${C_RESET}
@@ -5393,6 +5400,12 @@ install_app() {
     return 0
   fi
 
+  # --packages: an app outside the subset is neither installed nor converged.
+  if [[ -n "${ONLY_PACKAGES[*]:-}" && -z "${ONLY_PACKAGES[$CURRENT_PKG]:-}" ]]
+  then
+    return 0
+  fi
+
   # F-Droid-format apps, and the F-Droid client itself, get the client as
   # their installer of record so it can keep them updated on its own.
   local fdroid_owned=""
@@ -7326,6 +7339,8 @@ cmd_apply() {
   local enforce=""
   local enforce_only=""
   local no_enforce=""
+  local only_given=""
+  local -A ONLY_PHASES=() ONLY_PACKAGES=()
   local GRANT_PERMISSIONS=""
   local do_reboot=""
   local assume_yes=""
@@ -7370,6 +7385,27 @@ cmd_apply() {
       --no-enforce)
         no_enforce=1
         shift
+        ;;
+      --only)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        parse_only_phases "$2" || return 2
+        only_given=1
+        shift 2
+        ;;
+      --remove-only)
+        ONLY_PHASES[remove]=1
+        only_given=1
+        shift
+        ;;
+      --packages)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        parse_enforce_only "$2" || return 2
+        local pkg_item
+        while IFS= read -r pkg_item
+        do
+          ONLY_PACKAGES["$pkg_item"]=1
+        done < <(tr ',' '\n' <<< "$2")
+        shift 2
         ;;
       --enforce-only)
         require_flag_value "$1" "$#" || { usage >&2; return 2; }
@@ -7462,7 +7498,7 @@ cmd_apply() {
   # optional boolean in this file (see AGENTS.md's `.root.enabled // ""`
   # entry for why `//` is avoided here on principle). The CLI flag and the
   # config key OR together -- either one turning it on is enough.
-  if [[ -z "$enforce" && -z "$enforce_only" && -z "$no_enforce" ]]
+  if [[ -z "$enforce" && -z "$enforce_only" && -z "$no_enforce" && -z "$only_given" ]]
   then
     local config_enforce
     config_enforce="$(yq -r '.enforce == true' "$config")"
@@ -7628,7 +7664,7 @@ cmd_apply() {
     fi
     mapfile -t device_module_ids < <(yq -r '(.modules // [])[].id' "$device_config")
 
-    if ! sync_settings "$device_config" "$DEVICE_SERIAL" "$TARGET_USER" "$DRY_RUN"
+    if phase_on settings && ! sync_settings "$device_config" "$DEVICE_SERIAL" "$TARGET_USER" "$DRY_RUN"
     then
       overall_rc=1
     fi
@@ -7648,7 +7684,7 @@ cmd_apply() {
     # module even on a device with zero modules: entries left (e.g. every
     # configured module for this device was just migrated/removed,
     # exactly the scenario that motivated this).
-    if [[ ${#device_module_ids[@]} -gt 0 || -n "$enforce" ]]
+    if phase_on modules && [[ ${#device_module_ids[@]} -gt 0 || -n "$enforce" ]]
     then
       if ! ROOT_FRAMEWORK="$(resolve_root_framework "$device_config" "$cli_root_framework" "$DEVICE_SERIAL")"
       then
@@ -7758,11 +7794,14 @@ cmd_apply() {
 
     build_install_plan "$device_config"
 
-    local proceed=1
+    local proceed=1 do_install=1
+    phase_on install || do_install=""
+    [[ -z "$do_install" ]] && PLAN_PENDING=()
+    filter_rows_to_packages PLAN_PENDING
     INSTALL_ONLY_PKGS=()
     if [[ ${#PLAN_PENDING[@]} -eq 0 ]]
     then
-      log_ok "Nothing to install on $DEVICE_SERIAL ($PLAN_SKIP_COUNT already installed)"
+      [[ -n "$do_install" ]] && log_ok "Nothing to install on $DEVICE_SERIAL ($PLAN_SKIP_COUNT already installed)"
     else
       print_install_plan "$DEVICE_SERIAL"
 
@@ -7808,12 +7847,14 @@ cmd_apply() {
     # skip that convergence pass for unselected apps -- install_app itself
     # only consults INSTALL_ONLY_PKGS to decide whether to attempt the
     # actual install (see its comment).
-    if [[ -n "$proceed" ]] && ! for_each_app "$device_config" install_app
+    if [[ -n "$proceed" && -n "$do_install" ]] && ! for_each_app "$device_config" install_app
     then
       overall_rc=1
     fi
 
     build_removal_plan "$device_config"
+    phase_on remove || REMOVAL_PLAN_PENDING=()
+    filter_rows_to_packages REMOVAL_PLAN_PENDING
 
     if [[ ${#REMOVAL_PLAN_PENDING[@]} -gt 0 ]]
     then
@@ -7867,7 +7908,7 @@ cmd_apply() {
     # Xposed module state and scopes, after the apps themselves are
     # installed: Vector only lists a module once its app is on the device.
     # Needs root like modules: do, but not a module framework CLI.
-    if [[ -n "$proceed" && -n "$(xposed_rows "$device_config")" ]]
+    if phase_on modules && [[ -n "$proceed" && -n "$(xposed_rows "$device_config")" ]]
     then
       if [[ "$(yq -r '.root.enabled == false' "$device_config")" == true ]]
       then
@@ -7880,7 +7921,7 @@ cmd_apply() {
 
     # root.grants: su grants, after the apps are installed (an app has to
     # exist to have a uid). Needs root, but not a module framework CLI.
-    if [[ -n "$proceed" ]] && grants_configured "$device_config"
+    if phase_on grants && [[ -n "$proceed" ]] && grants_configured "$device_config"
     then
       local su_framework=""
       su_framework="$(grants_framework "$device_config" "$cli_root_framework" "$DEVICE_SERIAL")" || su_framework=""
@@ -7890,32 +7931,53 @@ cmd_apply() {
       fi
     fi
 
-    if [[ -n "$obtainium_needed" ]] && ! sync_obtainium_repos "$device_config" "$DEVICE_SERIAL" "$cli_root_framework"
+    if [[ -n "$do_install" && -n "$obtainium_needed" ]] && ! sync_obtainium_repos "$device_config" "$DEVICE_SERIAL" "$cli_root_framework"
     then
       overall_rc=1
     fi
 
-    if [[ -n "$proceed" ]] && ! sync_fdroid_client "$device_config" "$DEVICE_SERIAL" "$cli_root_framework"
+    if [[ -n "$do_install" && -n "$proceed" ]] && ! sync_fdroid_client "$device_config" "$DEVICE_SERIAL" "$cli_root_framework"
     then
       overall_rc=1
     fi
 
-    if [[ -n "$enforce_only" ]]
+    # Unconfigured apps. The list is --enforce-only's, narrowed by --packages;
+    # none given means every unconfigured app (plain --enforce / --only enforce).
+    local run_enforce="" enforce_pkgs="$enforce_only" enforce_nothing=""
+    if [[ -n "$only_given" ]]
     then
-      if ! enforce_config "$device_config" "$DEVICE_SERIAL" "$DRY_RUN" "$assume_yes" "$enforce_only"
+      phase_on enforce && run_enforce=1
+    elif [[ -n "$enforce" || -n "$enforce_only" ]]
+    then
+      run_enforce=1
+    fi
+    if [[ -n "$run_enforce" && ${#ONLY_PACKAGES[@]} -gt 0 ]]
+    then
+      local -a enforce_wanted
+      if [[ -n "$enforce_only" ]]
       then
-        overall_rc=1
+        mapfile -t enforce_wanted < <(filter_enforce_only "$enforce_only" "${!ONLY_PACKAGES[@]}")
+      else
+        enforce_wanted=("${!ONLY_PACKAGES[@]}")
       fi
-    elif [[ -n "$enforce" ]]
+      if [[ ${#enforce_wanted[@]} -eq 0 ]]
+      then
+        enforce_nothing=1
+      else
+        enforce_pkgs="$(IFS=,; printf '%s' "${enforce_wanted[*]}")"
+      fi
+    fi
+
+    if [[ -n "$run_enforce" && -z "$enforce_nothing" ]]
     then
       # Modules before apps here too, same ordering reasoning as the
-      # install/removal pass above.
-      if [[ -n "$module_root_resolved" ]] && ! enforce_modules "$device_config" "$DEVICE_SERIAL" "$ROOT_FRAMEWORK" "$DRY_RUN" "$assume_yes"
+      # install/removal pass above. Only a plain --enforce enforces modules.
+      if [[ -n "$enforce" && -z "$enforce_only" && -n "$module_root_resolved" ]] && ! enforce_modules "$device_config" "$DEVICE_SERIAL" "$ROOT_FRAMEWORK" "$DRY_RUN" "$assume_yes"
       then
         overall_rc=1
       fi
 
-      if ! enforce_config "$device_config" "$DEVICE_SERIAL" "$DRY_RUN" "$assume_yes"
+      if ! enforce_config "$device_config" "$DEVICE_SERIAL" "$DRY_RUN" "$assume_yes" "$enforce_pkgs"
       then
         overall_rc=1
       fi
@@ -7958,6 +8020,51 @@ cmd_apply() {
   emit_event "done" :ok "$([[ $overall_rc -eq 0 ]] && echo true || echo false)" :exit_code "$overall_rc"
 
   return "$overall_rc"
+}
+
+# --only's argument: comma-separated parts of apply (see usage). Fills
+# ONLY_PHASES in the caller's scope; "update" is the install pass.
+parse_only_phases() {
+  local csv="$1" k
+  local -a kinds
+  IFS=, read -ra kinds <<< "$csv"
+  if [[ ${#kinds[@]} -eq 0 ]]
+  then
+    log_error "--only needs at least one of: install, update, remove, enforce, settings, modules, grants"
+    return 1
+  fi
+  for k in "${kinds[@]}"
+  do
+    case "$k" in
+      install|update) ONLY_PHASES[install]=1 ;;
+      remove|enforce|settings|modules|grants) ONLY_PHASES["$k"]=1 ;;
+      *)
+        log_error "Invalid --only part: $k (expected install, update, remove, enforce, settings, modules or grants)"
+        return 1
+        ;;
+    esac
+  done
+}
+
+# Whether apply runs a part: always without --only, else only the listed ones.
+# Reads cmd_apply's only_given/ONLY_PHASES (dynamic scope).
+phase_on() {
+  [[ -z "${only_given:-}" || -n "${ONLY_PHASES[$1]:-}" ]]
+}
+
+# Drops from the tab-separated rows (name, pkg, ...) of the array named $1
+# every package that is not in ONLY_PACKAGES, when --packages was given.
+filter_rows_to_packages() {
+  [[ ${#ONLY_PACKAGES[@]} -gt 0 ]] || return 0
+  local -n rows_ref="$1"
+  local -a kept=()
+  local row name pkg
+  for row in "${rows_ref[@]}"
+  do
+    IFS=$'\t' read -r name pkg _ <<< "$row"
+    [[ -n "${ONLY_PACKAGES[$pkg]:-}" ]] && kept+=("$row")
+  done
+  rows_ref=("${kept[@]}")
 }
 
 # --enforce-only's argument: comma-separated Android package ids. Anything
