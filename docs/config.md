@@ -431,6 +431,8 @@ apps:
   uninstalls it -- unconditionally, with its own plan+confirm step, no
   `--enforce` needed. This is different from `--enforce`'s "anything
   undeclared": here the app is still explicitly listed, just marked unwanted.
+  A system app cannot be uninstalled without root: its data and updates are
+  removed and it is disabled instead, which `diff` shows as `removed`.
 - **`disabled: true`** means the app should be installed (if missing) and
   then disabled via `pm disable-user` -- present but dormant, not "don't
   install". `apply` re-enables it (`pm enable`) if you flip this back to
