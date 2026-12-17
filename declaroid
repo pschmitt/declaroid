@@ -275,6 +275,12 @@ ${C_BOLD}Options:${C_RESET}
                           \`niks3 push --stdin\` (warns if niks3 is not on the PATH)
       ${C_YELLOW}--enforce${C_RESET}           (apply only) Also uninstall device apps that aren't in the config
                           (prompts once per device; see -y below)
+      ${C_YELLOW}--enforce-only PKG,...${C_RESET}
+                          (apply only) Like --enforce, but for apps only, and only for the
+                          listed packages (comma-separated, repeatable), and only if they
+                          are still "extra" (exactly diff --full's "extra" rows). Modules and
+                          su grants are left alone. For a caller that previewed the extras
+                          and must not remove anything else
   ${C_YELLOW}-g, --grant, --grant-permissions${C_RESET}
                           (apply only) Pass -g to adb install/install-multiple, granting
                           every runtime permission at install time instead of prompting
@@ -7301,6 +7307,7 @@ cmd_apply() {
   local VERBOSE=""
   local bulk=""
   local enforce=""
+  local enforce_only=""
   local GRANT_PERMISSIONS=""
   local do_reboot=""
   local assume_yes=""
@@ -7341,6 +7348,15 @@ cmd_apply() {
       --enforce)
         enforce=1
         shift
+        ;;
+      --enforce-only)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        if ! parse_enforce_only "$2"
+        then
+          return 2
+        fi
+        enforce_only="${enforce_only:+$enforce_only,}$2"
+        shift 2
         ;;
       -g|--grant|--grant-permissions)
         GRANT_PERMISSIONS=1
@@ -7418,12 +7434,17 @@ cmd_apply() {
   # optional boolean in this file (see AGENTS.md's `.root.enabled // ""`
   # entry for why `//` is avoided here on principle). The CLI flag and the
   # config key OR together -- either one turning it on is enough.
-  if [[ -z "$enforce" ]]
+  if [[ -z "$enforce" && -z "$enforce_only" ]]
   then
     local config_enforce
     config_enforce="$(yq -r '.enforce == true' "$config")"
     [[ "$config_enforce" == true ]] && enforce=1
   fi
+
+  # --enforce-only is the narrow form: it wins over --enforce and the
+  # config's `enforce:`, so the module/grant enforcement they imply (which
+  # a caller's app preview never showed) does not run.
+  [[ -n "$enforce_only" ]] && enforce=""
 
   # Same OR pattern as enforce above. GRANT_PERMISSIONS itself is read by
   # install_apk_files/install_splits, several calls down through
@@ -7546,7 +7567,7 @@ cmd_apply() {
   for DEVICE_SERIAL in "${devices[@]}"
   do
     log_step "Target device: $(format_target_device "$DEVICE_SERIAL")"
-    emit_event start command apply device "$DEVICE_SERIAL" :enforce "$(json_bool "$enforce")" :dry_run "$(json_bool "$DRY_RUN")"
+    emit_event start command apply device "$DEVICE_SERIAL" :enforce "$(json_bool "$enforce$enforce_only")" :dry_run "$(json_bool "$DRY_RUN")"
     TARGET_USER="$(resolve_target_user "$DEVICE_SERIAL")"
 
     # Shadows $config with a copy that's had every apps:/modules: entry
@@ -7851,7 +7872,13 @@ cmd_apply() {
       overall_rc=1
     fi
 
-    if [[ -n "$enforce" ]]
+    if [[ -n "$enforce_only" ]]
+    then
+      if ! enforce_config "$device_config" "$DEVICE_SERIAL" "$DRY_RUN" "$assume_yes" "$enforce_only"
+      then
+        overall_rc=1
+      fi
+    elif [[ -n "$enforce" ]]
     then
       # Modules before apps here too, same ordering reasoning as the
       # install/removal pass above.
@@ -7905,19 +7932,89 @@ cmd_apply() {
   return "$overall_rc"
 }
 
+# --enforce-only's argument: comma-separated Android package ids. Anything
+# else is rejected up front, before a single app is touched.
+parse_enforce_only() {
+  local csv="$1" p
+  local -a pkgs
+  IFS=, read -ra pkgs <<< "$csv"
+  if [[ ${#pkgs[@]} -eq 0 ]]
+  then
+    log_error "--enforce-only needs at least one package"
+    return 1
+  fi
+  for p in "${pkgs[@]}"
+  do
+    if [[ ! "$p" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$ ]]
+    then
+      log_error "Invalid package id for --enforce-only: $p"
+      return 1
+    fi
+  done
+}
+
+# Prints the lines of "$2..." that are also in the comma-separated list $1,
+# in their original order.
+filter_enforce_only() {
+  local csv="$1"
+  shift
+  local -A allowed=()
+  local p
+  local -a pkgs
+  IFS=, read -ra pkgs <<< "$csv"
+  for p in "${pkgs[@]}"
+  do
+    allowed["$p"]=1
+  done
+  for p in "$@"
+  do
+    [[ -n "${allowed[$p]:-}" ]] && printf '%s\n' "$p"
+  done
+  return 0
+}
+
+array_contains() {
+  local needle="$1" e
+  shift
+  for e in "$@"
+  do
+    [[ "$e" == "$needle" ]] && return 0
+  done
+  return 1
+}
+
 # `apply --enforce`: uninstalls any device-installed, non-plumbing package
 # with no matching `pkg:` entry in the config (see list_extra_pkgs). Prompts
 # once for the whole batch on a given device, not once per package -- skip
 # the prompt with -y/--yes/--noconfirm/--no-confirm. Respects --dry-run:
-# prints what would be removed, uninstalls nothing.
+# prints what would be removed, uninstalls nothing. $5 (--enforce-only's
+# comma-separated package list) narrows the removal to those packages, and
+# only those still reported by list_extra_pkgs -- the same function
+# `diff --full` uses for its "extra" rows, so nothing outside what a diff
+# showed can ever be removed.
 enforce_config() {
   local config="$1"
   local device="$2"
   local dry_run="$3"
   local assume_yes="$4"
+  local only="${5:-}"
 
   local -a extra_pkgs
   mapfile -t extra_pkgs < <(list_extra_pkgs "$config" "$device")
+
+  if [[ -n "$only" ]]
+  then
+    local -a all_extra=("${extra_pkgs[@]}") wanted_pkgs
+    IFS=, read -ra wanted_pkgs <<< "$only"
+    mapfile -t extra_pkgs < <(filter_enforce_only "$only" "${all_extra[@]}")
+
+    local w
+    for w in "${wanted_pkgs[@]}"
+    do
+      [[ -z "$w" ]] && continue
+      array_contains "$w" "${extra_pkgs[@]}" || log_warn "$w is not an unconfigured app on $device anymore, leaving it alone"
+    done
+  fi
 
   if [[ ${#extra_pkgs[@]} -eq 0 ]]
   then

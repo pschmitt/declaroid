@@ -34,6 +34,7 @@ $ declaroid COMMAND [OPTIONS]
 | `--enforce` | apply | Also uninstall device apps that aren't in the config (prompts once per device); same as config `enforce: true` |
 | `-g, --grant, --grant-permissions` | apply | Pass `-g` to `adb install`/`install-multiple`, granting every runtime permission at install time instead of prompting later (gplay/github/url/local, and fdroid/izzyondroid when declaroid installs the APK itself -- with an `abi:` or the F-Droid client on the device -- not through `fdroidcl install`); same as config `grant_permissions: true` |
 | `--reboot` | apply | Reboot the target device(s) at the end if any module(s) were installed (no-op otherwise) |
+| `--enforce-only PKG,...` | apply | Like `--enforce`, but apps only and only the listed packages (comma-separated, repeatable), and only if they are still "extra" (exactly `diff --full`'s extra rows); modules and su grants are left alone. For callers that previewed the extras and must not remove anything else |
 | `-y, --yes, --noconfirm, --no-confirm` | apply, apply --enforce, uninstall, clear-cache | Skip the confirmation prompt. Apply's app/module install/uninstall/`--enforce` prompts also accept `m`/manual (`[y/N/m]`), which opens an fzf multi-select to narrow the batch down to specific apps/modules instead of all-or-nothing (requires `fzf`) |
 | `-v, --verbose` | apply | Also log each already-installed app as it's skipped, instead of just a count in the plan |
 | `-o, --output FILE\|DIR` | generate-config, download | generate-config: write to FILE instead of stdout; download: DIR to save the APK(s) in (default: `.`) |
@@ -217,3 +218,10 @@ enforce: true
 
 The CLI flag and the config key OR together -- either one is enough to turn
 it on for a given run.
+
+`--enforce-only PKG,PKG` is the narrow form: it removes just the listed
+packages, and only those that are still "extra" (the same selection as
+`diff --full`, so a configured, tracked or system package is never removed
+even if listed), skips module and su-grant enforcement, and overrides
+`enforce: true`. A tool that showed the user the extras can pass back exactly
+what was confirmed.
