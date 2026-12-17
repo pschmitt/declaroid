@@ -128,40 +128,116 @@ setup() {
   [ ! -e "$BATS_TEST_TMPDIR/installed" ]
 }
 
-@test "resolve_bundle_dir: explicit dir, default dir, default installable, none" {
+@test "resolve_bundle_ref: explicit dir, default dir, default installable (unbuilt), none" {
   # shellcheck disable=SC2329
-  nix() { printf '%s\n' "$*" > "$BATS_TEST_TMPDIR/nix_args"; printf '%s\n' "$BATS_TEST_TMPDIR/built"; }
-  mkdir -p "$BATS_TEST_TMPDIR/explicit" "$BATS_TEST_TMPDIR/built"
+  nix() { touch "$BATS_TEST_TMPDIR/nix_called"; }
+  mkdir -p "$BATS_TEST_TMPDIR/explicit"
   export XDG_CONFIG_HOME="$BATS_TEST_TMPDIR/xdg"
 
-  run resolve_bundle_dir "$BATS_TEST_TMPDIR/explicit"
+  run resolve_bundle_ref "$BATS_TEST_TMPDIR/explicit"
   [ "$output" = "$BATS_TEST_TMPDIR/explicit" ]
 
   # nothing configured: no bundle
-  run resolve_bundle_dir ""
+  run resolve_bundle_ref ""
   [ "$status" -eq 0 ]
   [ -z "$output" ]
 
-  # the Home Manager module's file: a flake installable, built on demand
+  # the Home Manager module's file: a flake installable, handed on as is
   mkdir -p "$XDG_CONFIG_HOME/declaroid"
   printf 'path:/cfg#android-apks\n' > "$XDG_CONFIG_HOME/declaroid/bundle"
-  run resolve_bundle_dir ""
-  [ "${lines[-1]}" = "$BATS_TEST_TMPDIR/built" ]
-  grep -qx 'build --no-link --print-out-paths path:/cfg#android-apks' "$BATS_TEST_TMPDIR/nix_args"
+  run resolve_bundle_ref ""
+  [ "$output" = "path:/cfg#android-apks" ]
+  [ ! -e "$BATS_TEST_TMPDIR/nix_called" ]
 
   # ... or a directory
   rm "$XDG_CONFIG_HOME/declaroid/bundle"
   ln -s "$BATS_TEST_TMPDIR/explicit" "$XDG_CONFIG_HOME/declaroid/bundle"
-  run resolve_bundle_dir ""
+  run resolve_bundle_ref ""
   [ "$output" = "$XDG_CONFIG_HOME/declaroid/bundle" ]
 }
 
-@test "resolve_bundle_dir: a bundle that cannot be built is only a warning" {
-  # shellcheck disable=SC2329
-  nix() { return 1; }
-  run resolve_bundle_dir 'path:/cfg#broken'
+# A nix that knows two bundle packages and "builds" them by creating the path.
+fake_nix() {
+  mkdir -p "$BATS_TEST_TMPDIR/bin" "$BATS_TEST_TMPDIR/store"
+  cat > "$BATS_TEST_TMPDIR/bin/nix" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >> "$BATS_TEST_TMPDIR/nix_calls"
+case "\$1" in
+  eval)
+    printf '{"com.example.a":{"link":"com.example.a.apk","path":"$BATS_TEST_TMPDIR/store/a.apk"},"com.example.p":{"link":"com.example.p","path":"$BATS_TEST_TMPDIR/store/p"},"com.example.z":{"link":"com.example.z.apk","path":"$BATS_TEST_TMPDIR/store/z.apk"}}\n'
+    ;;
+  build)
+    if [[ -n "\${FAKE_NIX_FAIL:-}" ]]
+    then
+      for i in 1 2 3; do echo "error: path '/nix/store/x\$i.apk' is required, but there is no substituter that can build it" >&2; done
+      exit 1
+    fi
+    for arg in "\${@:2}"
+    do
+      case "\$arg" in
+        *com.example.a*) : > "$BATS_TEST_TMPDIR/store/a.apk" ;;
+        *com.example.p*) mkdir -p "$BATS_TEST_TMPDIR/store/p" ;;
+      esac
+    done
+    ;;
+esac
+EOS
+  chmod +x "$BATS_TEST_TMPDIR/bin/nix"
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+@test "prepare_bundle_packages: builds only the wanted packages and links them" {
+  fake_nix
+  BUNDLE_DIR=""
+  VERBOSE=""
+  prepare_bundle_packages 'path:/cfg#android-apks' com.example.a com.example.p com.example.notinbundle 2>/dev/null
+  # one eval, one build -- of exactly the two bundled packages asked for
+  [ "$(grep -c '^eval ' "$BATS_TEST_TMPDIR/nix_calls")" -eq 1 ]
+  [ "$(grep -c '^build ' "$BATS_TEST_TMPDIR/nix_calls")" -eq 1 ]
+  grep '^build ' "$BATS_TEST_TMPDIR/nix_calls" | grep -q 'com.example.a'
+  grep '^build ' "$BATS_TEST_TMPDIR/nix_calls" | grep -q 'com.example.p'
+  [ "$(grep '^build ' "$BATS_TEST_TMPDIR/nix_calls" | grep -c 'com.example.z')" -eq 0 ]
+  [ -f "$BUNDLE_DIR/com.example.a.apk" ]
+  [ -d "$BUNDLE_DIR/com.example.p" ]
+  [ ! -e "$BUNDLE_DIR/com.example.z.apk" ]
+}
+
+@test "prepare_bundle_packages: what is already in the store is not built" {
+  fake_nix
+  mkdir -p "$BATS_TEST_TMPDIR/store"
+  : > "$BATS_TEST_TMPDIR/store/a.apk"
+  BUNDLE_DIR=""
+  VERBOSE=""
+  prepare_bundle_packages 'path:/cfg#android-apks' com.example.a 2>/dev/null
+  [ "$(grep -c '^build ' "$BATS_TEST_TMPDIR/nix_calls")" -eq 0 ]
+  [ -f "$BUNDLE_DIR/com.example.a.apk" ]
+}
+
+@test "prepare_bundle_packages: a failing build is one summary line, not nix's per-path errors" {
+  fake_nix
+  BUNDLE_DIR=""
+  VERBOSE=""
+  FAKE_NIX_FAIL=1 run prepare_bundle_packages 'path:/cfg#android-apks' com.example.a com.example.p
   [ "$status" -eq 0 ]
-  [[ "$output" == *"installing from the stores"* ]]
+  [[ "$output" != *"is required"* ]]
+  [[ "$output" == *"bundle: 2 APK(s) not in any cache; using the stores"* ]]
+  [ "$(grep -c 'not in any cache' <<< "$output")" -eq 1 ]
+}
+
+@test "prepare_bundle_packages: a bundle without per-package outputs is a warning" {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/nix"
+  chmod +x "$BATS_TEST_TMPDIR/bin/nix"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run prepare_bundle_packages 'path:/cfg#android-apks' com.example.a
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"using the stores"* ]]
+}
+
+@test "prepare_bundle_packages: a directory or no packages never calls nix" {
+  fake_nix
+  prepare_bundle_packages "$BATS_TEST_TMPDIR" com.example.a
+  prepare_bundle_packages 'path:/cfg#android-apks'
+  [ ! -e "$BATS_TEST_TMPDIR/nix_calls" ]
 }
 
 @test "lock: a gplay app at an unchanged version code is not downloaded again" {

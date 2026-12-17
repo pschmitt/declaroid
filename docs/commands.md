@@ -57,6 +57,14 @@ $ declaroid COMMAND [OPTIONS]
 | `--push` | fetch | Push every path of the lock to the binary cache with `niks3 push --stdin` (warns if `niks3` is not on the PATH) |
 | `-h, --help` | all | Show help |
 
+`apply` fetches only what its install pass needs, and only when it installs
+something: the bundle's APKs of the packages to install, and the index of each
+F-Droid-format repo an unbundled app comes from. Runs without an install pass
+(`--only remove`, `enforce`, `modules`, `grants`) or with nothing to install
+touch neither. An index that cannot be updated is a warning when an earlier
+copy is cached (the install uses it); without one only the apps that need that
+repo fail.
+
 ## Generating a config from an existing device
 
 Already have a phone set up the way you want and just want a starting

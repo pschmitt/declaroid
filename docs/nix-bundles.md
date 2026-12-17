@@ -133,9 +133,17 @@ different set of splits than when the lock was made) is refused; `lock` again.
 The bundle is, in this order: `--bundle`, `$DECLAROID_BUNDLE`, or
 `${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/bundle`. Each can be a
 directory or a flake installable (`path:/home/me/dotfiles#android-apks`),
-which `apply` builds with `nix build` first; a bundle that cannot be built
-(for example a Play app that `declaroid fetch` has not added yet) is a
-warning, not an error. The Home Manager module's `bundle` option
+which `apply` builds with `nix build`, but only the packages that run
+installs or updates (`<installable>.byPackage."<pkg>".drv`, one output per
+package; the bundle as a whole holds the APKs of every device, many of them
+in no cache) and only when there is something to install: `--only remove`,
+`--only enforce`, `modules`, `grants` and a run with nothing pending never
+build, or even evaluate, the bundle. Building is bounded by
+`$DECLAROID_BUNDLE_TIMEOUT` (seconds, default 600). What cannot be had (not in
+the bundle, in no cache, a Play app that `declaroid fetch` has not added yet,
+too slow) is installed from its store; a single line says how many
+(`bundle: 3 APK(s) not in any cache; using the stores`), nix's own per-path
+errors only show with `--verbose` -- a warning, not an error. The Home Manager module's `bundle` option
 writes that file:
 
 ```nix

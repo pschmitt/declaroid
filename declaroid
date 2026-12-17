@@ -3143,6 +3143,21 @@ ensure_fdroid_repo() {
 
 # Refreshes the index of the repo FDROID_REPO_URL/FDROID_REPO_FPR (see
 # fdroid_resolve_repo), once per process; verifies it when pinned.
+# Runs an index update command ("$@"). When it fails but an index is cached
+# already (an earlier update), that is a warning and the run goes on with the
+# cached one; without any cached index it fails.
+fdroid_index_update_or_cached() {
+  local jar
+  "$@" >&2 && return 0
+  jar="$(fdroid_index_jars "${FDROID_REPO_URL:-}" | head -n1)"
+  if [[ -n "$jar" && -s "$jar" ]]
+  then
+    log_warn "Could not update the index${FDROID_REPO_URL:+ of $FDROID_REPO_URL}; using the cached one"
+    return 0
+  fi
+  return 1
+}
+
 fdroid_refresh_index() {
   local key="${FDROID_REPO_URL:-main}"
   [[ -z "${FDROID_INDEX_REFRESHED[$key]:-}" ]] || return 0
@@ -3150,11 +3165,11 @@ fdroid_refresh_index() {
   if [[ -z "$FDROID_REPO_URL" ]]
   then
     log_step "Updating F-Droid index"
-    fdroidcl update >&2 || return 1
+    fdroid_index_update_or_cached fdroidcl update || return 1
   else
     ensure_fdroid_repo "$FDROID_REPO_URL" "$FDROID_REPO_FPR" || return 1
     log_step "Updating the index of $FDROID_REPO_URL"
-    fdroidcl_repo "$FDROID_REPO_URL" update >&2 || return 1
+    fdroid_index_update_or_cached fdroidcl_repo "$FDROID_REPO_URL" update || return 1
     unset 'FDROID_INDEX_VERIFIED[$FDROID_REPO_URL]'
     fdroid_repo_verify "$FDROID_REPO_URL" "$FDROID_REPO_FPR" || return 1
   fi
@@ -4257,15 +4272,15 @@ sync_app_disabled_state() {
 # subset of PLAN_PENDING -- every other app still runs the full pass below
 # it, just with the actual install attempt skipped, so state.disabled:
 # convergence keeps happening for apps the user didn't select too.
-# Resolves where `apply` takes bundled APKs from and prints the directory
-# (nothing when there is no bundle). $1 is --bundle's value, else
-# $DECLAROID_BUNDLE, else ${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/bundle
+# Resolves where `apply` takes bundled APKs from and prints it, without
+# building anything (nothing when there is no bundle). $1 is --bundle's value,
+# else $DECLAROID_BUNDLE, else ${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/bundle
 # (what the Home Manager module's `bundle` option manages). A directory is
-# used as is; a value with a `#` (or a regular file holding one) is a flake
-# installable, built with `nix build` -- substituted from a binary cache
-# when one has it, so the APKs need not be in any closure beforehand. A
-# bundle that cannot be built is a warning: apply falls back to the stores.
-resolve_bundle_dir() {
+# printed as is; a value with a `#` (or a regular file holding one) is a flake
+# installable, printed as is too: `prepare_bundle_packages` builds just the
+# packages a run installs, when it knows them, so a run that installs nothing
+# never builds (or even evaluates) the bundle.
+resolve_bundle_ref() {
   local value="$1"
   local default="${XDG_CONFIG_HOME:-$HOME/.config}/declaroid/bundle"
 
@@ -4281,26 +4296,136 @@ resolve_bundle_dir() {
   fi
   [[ -n "$value" ]] || return 0
 
-  if [[ -d "$value" ]]
+  if [[ -d "$value" || "$value" == *#* ]]
   then
     printf '%s\n' "$value"
     return 0
   fi
 
-  if [[ "$value" == *#* ]]
+  log_warn "APK bundle $value is neither a directory nor a flake installable, ignoring it"
+}
+
+# How long building the bundle's APKs of a run may take (seconds).
+BUNDLE_BUILD_TIMEOUT="${DECLAROID_BUNDLE_TIMEOUT:-600}"
+
+# Makes the APKs of the packages "$2"... available from the bundle
+# installable $1 and points BUNDLE_DIR at a directory of links to them (the
+# layout `install_app` reads: <pkg>.apk or a <pkg>/ directory). Only these
+# packages are built, never the whole bundle (which holds the APKs of every
+# device, many of them in no cache). Always returns 0: what cannot be had
+# from the bundle -- not in it, in no cache, the build too slow -- is
+# installed from its store, and one summary line says so (nix's own
+# per-path errors only reach the output with --verbose).
+prepare_bundle_packages() {
+  local ref="$1"
+  shift
+  [[ -n "$ref" && "$ref" == *#* && $# -gt 0 ]] || return 0
+  if ! command -v nix >/dev/null 2>&1
   then
-    local out
-    log_step "Building the APK bundle $value"
-    if out="$(nix build --no-link --print-out-paths "$value" | tail -n1)" && [[ -d "$out" ]]
-    then
-      printf '%s\n' "$out"
-      return 0
-    fi
-    log_warn "Cannot build the APK bundle $value, installing from the stores"
+    log_warn "bundle: nix is not available; using the stores"
     return 0
   fi
 
-  log_warn "APK bundle $value is neither a directory nor a flake installable, ignoring it"
+  # The packages the bundle knows, with the link name each has and the store
+  # path it would be. Cheap: this evaluates, it builds nothing.
+  if [[ -z "${BUNDLE_PKG_MAP:-}" ]]
+  then
+    BUNDLE_PKG_MAP="$(timeout "$BUNDLE_BUILD_TIMEOUT" nix eval --json "$ref.byPackage" --apply 'bp: builtins.mapAttrs (_: v: { inherit (v) link; path = toString v.drv; }) bp' 2>/dev/null)" || BUNDLE_PKG_MAP=""
+    if [[ -z "$BUNDLE_PKG_MAP" ]]
+    then
+      BUNDLE_PKG_MAP="{}"
+      log_warn "bundle: cannot read the per-package outputs of $ref; using the stores"
+      return 0
+    fi
+  fi
+
+  local pkg link path
+  local -a want=() missing=()
+  for pkg in "$@"
+  do
+    path="$(jq -r --arg p "$pkg" '.[$p].path // empty' <<< "$BUNDLE_PKG_MAP")"
+    [[ -n "$path" ]] || continue
+    want+=("$pkg")
+    [[ -e "$path" ]] || missing+=("$pkg")
+  done
+  [[ ${#want[@]} -gt 0 ]] || return 0
+
+  if [[ ${#missing[@]} -gt 0 ]]
+  then
+    log_step "Building ${#missing[@]} APK(s) of the bundle"
+    local -a installables=()
+    for pkg in "${missing[@]}"
+    do
+      installables+=("$ref.byPackage.\"$pkg\".drv")
+    done
+    local nix_log
+    nix_log="$(mktemp "${TMPDIR:-/tmp}/declaroid-bundle.XXXXXX")"
+    timeout "$BUNDLE_BUILD_TIMEOUT" nix build --no-link --keep-going "${installables[@]}" >"$nix_log" 2>&1
+    local build_rc=$?
+    if [[ -n "$VERBOSE" ]]
+    then
+      cat "$nix_log" >&2
+    fi
+    rm -f "$nix_log"
+    if [[ $build_rc -eq 124 ]]
+    then
+      log_warn "bundle: building took longer than ${BUNDLE_BUILD_TIMEOUT}s; using the stores for what is not there yet"
+    fi
+  fi
+
+  if [[ -z "${BUNDLE_RUN_DIR:-}" ]]
+  then
+    mkdir -p "$CACHE_ROOT"
+    BUNDLE_RUN_DIR="$(mktemp -d "$CACHE_ROOT/bundle-run.XXXXXX")" || return 0
+    register_cleanup_dir "$BUNDLE_RUN_DIR"
+  fi
+  local unavailable=0
+  for pkg in "${want[@]}"
+  do
+    path="$(jq -r --arg p "$pkg" '.[$p].path' <<< "$BUNDLE_PKG_MAP")"
+    link="$(jq -r --arg p "$pkg" '.[$p].link' <<< "$BUNDLE_PKG_MAP")"
+    if [[ -e "$path" ]]
+    then
+      ln -sfn "$path" "$BUNDLE_RUN_DIR/$link"
+    else
+      unavailable=$((unavailable + 1))
+    fi
+  done
+  if [[ $unavailable -gt 0 ]]
+  then
+    log_warn "bundle: $unavailable APK(s) not in any cache; using the stores"
+  fi
+  BUNDLE_DIR="$BUNDLE_RUN_DIR"
+}
+
+# The sources the install pass of PLAN_PENDING (read from cmd_apply's scope,
+# narrowed by INSTALL_ONLY_PKGS) needs: bundle APKs of those packages, then
+# the index of each F-Droid-format repo an app that is not bundled comes
+# from. A failed index update is a warning when a cached index exists (the
+# install then uses it); without one, install_fdroid fails for that app only.
+prepare_install_sources() {
+  local config="$1" row name pkg store
+  local -a pkgs=()
+  for row in "${PLAN_PENDING[@]}"
+  do
+    IFS=$'\t' read -r name pkg store <<< "$row"
+    [[ ${#INSTALL_ONLY_PKGS[@]} -eq 0 || -n "${INSTALL_ONLY_PKGS[$pkg]:-}" ]] && pkgs+=("$pkg")
+  done
+  [[ ${#pkgs[@]} -gt 0 ]] || return 0
+  [[ -n "$DRY_RUN" ]] || prepare_bundle_packages "$BUNDLE_REF" "${pkgs[@]}"
+
+  local CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR CURRENT_ABI
+  while IFS="$ROW_SEP" read -r CURRENT_NAME CURRENT_PKG CURRENT_STORE CURRENT_REPO CURRENT_ASSET CURRENT_PATH CURRENT_PROFILE CURRENT_URL CURRENT_SHA256 CURRENT_STATE_INSTALLED CURRENT_STATE_DISABLED CURRENT_FDROID_REPO CURRENT_FDROID_FPR CURRENT_ABI <&3
+  do
+    [[ "$CURRENT_STORE" == fdroid || "$CURRENT_STORE" == izzyondroid ]] || continue
+    array_contains "$CURRENT_PKG" "${pkgs[@]}" || continue
+    # Bundled: no index needed.
+    [[ -n "${BUNDLE_DIR:-}" && ( -e "$BUNDLE_DIR/$CURRENT_PKG.apk" || -e "$BUNDLE_DIR/$CURRENT_PKG" ) ]] && continue
+    [[ -n "$DRY_RUN" ]] && continue
+    check_deps fdroidcl || continue
+    fdroid_resolve_repo "$CURRENT_STORE" "$CURRENT_FDROID_REPO" "$CURRENT_FDROID_FPR" || continue
+    fdroid_refresh_index || true
+  done 3< <(app_rows "$config")
 }
 
 # The lock file that belongs to CONFIG: its `lock_file:` if it has one (a
@@ -7479,13 +7604,20 @@ cmd_apply() {
   [[ -n "$JSON_EVENTS" ]] && check_deps jq
   [[ -n "$JSON_EVENTS" ]] && json_stream_begin
 
-  # Resolved once, before a meta config fans out: the exported directory is
-  # what every leaf's own apply then picks up (no second nix build).
-  if [[ -z "${DECLAROID_BUNDLE_RESOLVED:-}" ]]
+  # Only looked up here, never built: a flake installable is built per
+  # device, for the packages that device installs (prepare_bundle_packages),
+  # and a run that installs nothing never touches it. Exported so a meta
+  # config's leaves see the same reference.
+  local BUNDLE_REF=""
+  BUNDLE_REF="$(resolve_bundle_ref "$BUNDLE_DIR")"
+  export DECLAROID_BUNDLE="$BUNDLE_REF"
+  if [[ -d "$BUNDLE_REF" ]]
   then
-    BUNDLE_DIR="$(resolve_bundle_dir "$BUNDLE_DIR")"
-    [[ -n "$BUNDLE_DIR" ]] && log_step "Using the APK bundle $BUNDLE_DIR"
-    export DECLAROID_BUNDLE="$BUNDLE_DIR" DECLAROID_BUNDLE_RESOLVED=1
+    BUNDLE_DIR="$BUNDLE_REF"
+    log_step "Using the APK bundle $BUNDLE_DIR"
+    BUNDLE_REF=""
+  else
+    BUNDLE_DIR=""
   fi
 
   if ! resolve_or_dispatch_config cmd_apply "$config" "${orig_args[@]}"
@@ -7550,15 +7682,6 @@ cmd_apply() {
     set_gplay_backend "$config" || return 2
     check_gplay_deps
   fi
-
-  local fd_store fd_url fd_fpr
-  while IFS="$ROW_SEP" read -r fd_store fd_url fd_fpr <&3
-  do
-    [[ -n "$fd_store" ]] || continue
-    check_deps fdroidcl
-    fdroid_resolve_repo "$fd_store" "$fd_url" "$fd_fpr" || return 2
-    fdroid_refresh_index || return 1
-  done 3< <(config_fdroid_repos "$config")
 
   if printf '%s\n' "${stores[@]}" | grep -qx github
   then
@@ -7854,6 +7977,15 @@ cmd_apply() {
     # skip that convergence pass for unselected apps -- install_app itself
     # only consults INSTALL_ONLY_PKGS to decide whether to attempt the
     # actual install (see its comment).
+    # What the installs below need, fetched now that the plan names them: the
+    # bundle's APKs of these packages, and the index of each F-Droid repo they
+    # come from. A run without installs (--only remove, enforce, ...) or with
+    # nothing to install gets here with an empty plan and fetches nothing.
+    if [[ -n "$proceed" && -n "$do_install" && ${#PLAN_PENDING[@]} -gt 0 ]]
+    then
+      prepare_install_sources "$device_config"
+    fi
+
     if [[ -n "$proceed" && -n "$do_install" ]] && ! for_each_app "$device_config" install_app
     then
       overall_rc=1

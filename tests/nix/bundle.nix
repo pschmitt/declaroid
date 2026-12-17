@@ -58,6 +58,18 @@ assert
     "com.example.cli"
     "com.example.play"
   ];
+# Every package has its own output (what `apply` builds instead of the whole
+# bundle): the link name it has in the bundle directory, and its path.
+assert
+  lib.attrNames bundle.byPackage == [
+    "com.example.cli"
+    "com.example.play"
+    "org.example.file"
+    "org.example.gh"
+  ];
+assert bundle.byPackage."com.example.play".link == "com.example.play";
+assert bundle.byPackage."org.example.gh".link == "org.example.gh.apk";
+assert bundle.byPackage."org.example.gh".drv == bundle.apkApps."org.example.gh.apk";
 pkgs.runCommand "declaroid-bundle-requirefile" { nativeBuildInputs = [ pkgs.nix ]; } ''
   export NIX_STATE_DIR=$TMPDIR/state NIX_LOG_DIR=$TMPDIR/log HOME=$TMPDIR
   ${checks}

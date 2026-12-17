@@ -127,5 +127,21 @@ in
   (old: {
     passthru = (old.passthru or { }) // {
       inherit playApps apkApps;
+      # Each package's own output, by package id: `link` is its name in the
+      # bundle directory, `drv` the store path. `declaroid apply` builds just
+      # the packages a run installs (`<bundle>.byPackage."<pkg>".drv`) instead
+      # of the whole bundle, which holds the APKs of every device.
+      byPackage =
+        lib.mapAttrs (pkg: drv: {
+          link = pkg;
+          inherit drv;
+        }) playApps
+        // lib.mapAttrs' (
+          file: drv:
+          lib.nameValuePair (lib.removeSuffix ".apk" file) {
+            link = file;
+            inherit drv;
+          }
+        ) (apkApps // lib.mapAttrs' (pkg: path: lib.nameValuePair "${pkg}.apk" path) apks);
     };
   })
