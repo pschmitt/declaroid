@@ -5708,17 +5708,6 @@ install_app() {
   return "$rc"
 }
 
-# Is $2 a disabled system app on $1? That is as removed as a system app gets
-# without root.
-is_system_app_disabled() {
-  local device="$1"
-  local pkg="$2"
-
-  adb -s "$device" shell "pm list packages -s -d '$(shell_escape_single_quoted "$pkg")'" </dev/null 2>/dev/null \
-    | tr -d '\r' \
-    | grep -qx "package:$pkg"
-}
-
 is_system_app() {
   local device="$1"
   local pkg="$2"
@@ -5728,32 +5717,12 @@ is_system_app() {
     | grep -qx "package:$pkg"
 }
 
-# A system app cannot be uninstalled: delete its data and updates, then
-# disable it.
-disable_system_app() {
-  local device="$1"
-  local pkg
-  pkg="$(shell_escape_single_quoted "$2")"
-
-  adb -s "$device" shell "pm clear '$pkg'" </dev/null >/dev/null 2>&1
-  # Without --user this only removes the updates of a system app
-  adb -s "$device" shell "pm uninstall '$pkg'" </dev/null >/dev/null 2>&1
-  adb -s "$device" shell "pm disable-user '$pkg'" </dev/null >/dev/null 2>&1
-  is_system_app_disabled "$device" "$2"
-}
-
 # See install_app's comment -- same convention, repo/asset/path are unused
 # here (uninstalling doesn't care what store an app came from).
 uninstall_app() {
   if ! is_installed "$DEVICE_SERIAL" "$CURRENT_PKG"
   then
     log_skip "$CURRENT_NAME ($CURRENT_PKG) not installed"
-    return 0
-  fi
-
-  if is_system_app_disabled "$DEVICE_SERIAL" "$CURRENT_PKG"
-  then
-    log_skip "$CURRENT_NAME ($CURRENT_PKG) is a system app and already disabled"
     return 0
   fi
 
@@ -5773,8 +5742,8 @@ uninstall_app() {
   if is_system_app "$DEVICE_SERIAL" "$CURRENT_PKG" \
     && is_installed "$DEVICE_SERIAL" "$CURRENT_PKG"
   then
-    disable_system_app "$DEVICE_SERIAL" "$CURRENT_PKG" || return 1
-    log_ok "$CURRENT_NAME ($CURRENT_PKG) is a system app: disabled"
+    log_error "$CURRENT_NAME ($CURRENT_PKG) is a system app and cannot be uninstalled: use state.disabled: true instead"
+    return 1
   elif [[ $rc -eq 0 ]]
   then
     log_ok "$CURRENT_NAME ($CURRENT_PKG) uninstalled"
@@ -7240,8 +7209,7 @@ build_removal_plan() {
     [[ -z "$row" ]] && continue
     IFS="$ROW_SEP" read -r name pkg _store _repo _asset _path _profile _url _sha256 state_installed _state_disabled <<< "$row"
 
-    if [[ "$state_installed" == false ]] && is_installed "$DEVICE_SERIAL" "$pkg" \
-      && ! is_system_app_disabled "$DEVICE_SERIAL" "$pkg"
+    if [[ "$state_installed" == false ]] && is_installed "$DEVICE_SERIAL" "$pkg"
     then
       REMOVAL_PLAN_PENDING+=("$name"$'\t'"$pkg")
     fi
@@ -9971,8 +9939,7 @@ diff_rows() {
 
       if [[ "$CURRENT_STATE_INSTALLED" == false ]]
       then
-        if is_installed "$DEVICE_SERIAL" "$CURRENT_PKG" \
-          && ! is_system_app_disabled "$DEVICE_SERIAL" "$CURRENT_PKG"
+        if is_installed "$DEVICE_SERIAL" "$CURRENT_PKG"
         then
           printf '%s\t%s\t%s\tunwanted\n' "$CURRENT_NAME" "$CURRENT_PKG" "$CURRENT_STORE"
         else
