@@ -91,6 +91,11 @@ _declaroid() {
             '(-f --force-download)'{-f,--force-download}'[Re-download even if a cached copy exists]' \
             '(-b --bundle)'{-b,--bundle}'[Install apps from a Nix-built APK bundle]:bundle:_files -/' \
             '--enforce[Also uninstall device apps that are not in the config]' \
+            '--enforce-only[Uninstall only these unconfigured apps (comma-separated packages)]:packages: ' \
+            '--no-enforce[Ignore the config enforce: true, remove nothing unconfigured]' \
+            '--remove-only[Only uninstall (same as --only remove)]' \
+            '--only[Run only these parts of apply]:parts:_values -s , part install update remove enforce settings modules grants' \
+            '--packages[Restrict install, remove and enforce to these packages (comma-separated)]:packages: ' \
             '--reboot[Reboot the target device(s) at the end if any module(s) were installed]' \
             '(-y --yes --noconfirm --no-confirm)'{-y,--yes,--noconfirm,--no-confirm}'[Skip the apply/--enforce confirmation prompts]' \
             '(-v --verbose)'{-v,--verbose}'[Log each already-installed app skipped, not just a count]' \
