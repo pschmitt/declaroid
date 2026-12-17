@@ -6912,6 +6912,13 @@ for_each_app() {
     # would otherwise cause.
     [[ -z "$CURRENT_PKG" ]] && continue
 
+    # apply --packages: an app outside the subset is not part of this run, so
+    # it gets no step events either (a client would show it as done).
+    if [[ -n "${ONLY_PACKAGES[*]:-}" && -z "${ONLY_PACKAGES[$CURRENT_PKG]:-}" ]]
+    then
+      continue
+    fi
+
     emit_event step phase "${app_fn%_app}" status running label "$CURRENT_NAME" package "$CURRENT_PKG" source "$CURRENT_STORE" message ""
     if ! "$app_fn"
     then
@@ -8198,11 +8205,14 @@ enforce_config() {
   for pkg in "${extra_pkgs[@]}"
   do
     log_step "Uninstalling $pkg"
+    emit_event step phase enforce status running label "$pkg" package "$pkg" source "" message ""
     if adb -s "$device" uninstall "$pkg"
     then
       log_ok "$pkg uninstalled"
+      emit_event step phase enforce status ok label "$pkg" package "$pkg" source "" message ""
     else
       log_error "$pkg failed to uninstall"
+      emit_event step phase enforce status error label "$pkg" package "$pkg" source "" message "failed to uninstall"
       failures=$((failures + 1))
     fi
   done

@@ -208,3 +208,45 @@ setup() {
   run cmd_apply --only
   [ "$status" -eq 2 ]
 }
+
+@test "enforce_config: JSON mode emits a step event per removed package" {
+  local out="$BATS_TEST_TMPDIR/steps.jsonl"
+  # shellcheck disable=SC2034 # read by emit_event
+  JSON_EVENTS=1
+  enforce_config "$(fixture list_extra_pkgs/config.yaml)" fake-device "" 1 "com.example.extra,com.example.extra2" 9>"$out" 2>/dev/null
+  run jq -r 'select(.event == "step" and .phase == "enforce" and .package == "com.example.extra2") | .status' "$out"
+  [ "${lines[0]}" = "running" ]
+  [ "${lines[1]}" = "ok" ]
+  run jq -r 'select(.event == "step") | .package' "$out"
+  [ "${#lines[@]}" -eq 4 ]
+}
+
+@test "enforce_config: a failing uninstall ends in an error step event" {
+  local out="$BATS_TEST_TMPDIR/steps.jsonl"
+  # shellcheck disable=SC2034 # read by emit_event
+  JSON_EVENTS=1
+  local real_adb
+  real_adb="$(declare -f adb)"
+  eval "${real_adb/adb ()/real_adb ()}"
+  # shellcheck disable=SC2329
+  adb() { [[ "$3" == "uninstall" ]] && return 1; real_adb "$@"; }
+  enforce_config "$(fixture list_extra_pkgs/config.yaml)" fake-device "" 1 "com.example.extra" 9>"$out" 2>/dev/null || true
+  run jq -r 'select(.event == "step") | .status' "$out"
+  [ "${lines[0]}" = "running" ]
+  [ "${lines[1]}" = "error" ]
+}
+
+@test "for_each_app: --packages leaves the apps outside the subset without step events" {
+  local out="$BATS_TEST_TMPDIR/steps.jsonl"
+  # shellcheck disable=SC2034 # read by emit_event / for_each_app
+  JSON_EVENTS=1
+  # shellcheck disable=SC2034 # read by for_each_app
+  local -A ONLY_PACKAGES=([com.example.pending]=1)
+  # shellcheck disable=SC2329
+  fake_app() { true; }
+  for_each_app "$(fixture build_plans/mixed.yaml)" fake_app 9>"$out" 2>/dev/null
+  run jq -r 'select(.event == "step") | .package' "$out"
+  [ "${lines[0]}" = "com.example.pending" ]
+  [ "${lines[1]}" = "com.example.pending" ]
+  [ "${#lines[@]}" -eq 2 ]
+}

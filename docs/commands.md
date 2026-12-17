@@ -156,7 +156,7 @@ each fact is known. Log lines become `log` events; output of external tools
 | `app` (diff) | `package`, `label`, `source` (store), `status` (`installed`, `missing`, `disabled`, `unwanted`, `removed`, `extra`, `kept`: protected by `keep:`), `action` (`install`, `remove`, `keep`, `extra`, `kept`), `installed`, `current` (the device's versionCode or `null`), `wanted` (always `null`: a read-only diff doesn't resolve the store's latest version) |
 | `module` (modules) | `name`, `id`, `version`, `enabled` (true, false, null), `state` (`installed`, `missing`, `extra`) |
 | `grant` (modules) | `package`, `uid` (or `null`), `state` (`granted`, `missing`, `uninstalled`, `extra`) |
-| `step` (apply) | `phase` (`install`, `uninstall`), `package`, `label`, `source`, `status` (`running`, then `ok` or `error`), `message` |
+| `step` (apply) | `phase` (`install`, `uninstall`, `enforce`), `package`, `label`, `source`, `status` (`running`, then `ok` or `error`), `message` |
 | `log` | `level` (`info`, `warn`, `error`), `message` |
 | `summary` | diff: `configured`, `installed`, `missing`, `disabled`, `unwanted`, `removed`, `extra`, `kept`; modules: `installed`, `missing`, `extra`, `grants_granted`, `grants_missing` |
 | `error` | `code`, `message`, plus per code: `no_config_for_device` (a meta config has no leaf whose `device:` matches the device; `device`, `query`, `config`). A fixable condition, not a crash: no `done` follows the failed device |
