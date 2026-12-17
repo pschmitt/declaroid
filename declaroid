@@ -289,8 +289,11 @@ ${C_BOLD}Options:${C_RESET}
                           default: \$DECLAROID_BUNDLE)
                           (gplay only for download -- fdroid/izzyondroid cache on
                           fdroidcl's own terms, outside declaroid's control)
-      ${C_YELLOW}--push${C_RESET}              (fetch only) Push every path of the lock to the binary cache with
-                          \`niks3 push --stdin\` (warns if niks3 is not on the PATH)
+      ${C_YELLOW}--push${C_RESET}              (fetch, lock) Push every path of the lock (lock: every APK it
+                          adds to the store) to the binary cache with \`niks3 push
+                          --stdin\` (warns if niks3 is not on the PATH). The default
+                          when \$DECLAROID_PUSH is 1/true/yes/on
+      ${C_YELLOW}--no-push${C_RESET}           (fetch, lock) Do not push, whatever \$DECLAROID_PUSH says
       ${C_YELLOW}--enforce${C_RESET}           (apply only) Also uninstall device apps that aren't in the config
                           (prompts once per device; see -y below)
       ${C_YELLOW}--only KIND,...${C_RESET}     (apply only) Run just these parts of apply, nothing else: install, update
@@ -4903,6 +4906,27 @@ flat_store_path() {
   nix-store --print-fixed-path sha256 "$hex" "$name"
 }
 
+# Whether fetch and lock push what they add to the store to the binary
+# cache by default: $DECLAROID_PUSH is 1, true, yes or on (programs.declaroid
+# .push.enable). `--push` forces it on, `--no-push` off.
+push_by_default() {
+  case "${DECLAROID_PUSH:-}" in
+    1|true|yes|on) return 0 ;;
+  esac
+  return 1
+}
+
+# Pushes the store paths on stdin with `niks3 push --stdin`. Warns (and
+# fails) when niks3 is missing.
+push_store_paths() {
+  if ! command -v niks3 >/dev/null 2>&1
+  then
+    log_warn "niks3 is not on the PATH, nothing is pushed"
+    return 1
+  fi
+  niks3 push --stdin
+}
+
 # Adds the APK of $1 to the Nix store as <pkg>.apk (the path nix/bundle.nix
 # has for it) unless it is there: from the file $4 if given, else from the
 # URL $3. The file must have the sha256 (hex) $2. `lock` does this for
@@ -4949,6 +4973,11 @@ lock_cache_apk() {
   fi
   rm -rf "$tmp"
   log_step "  stored as $stored"
+  if [[ -n "${LOCK_PUSH:-}" && -z "${DRY_RUN:-}" ]]
+  then
+    printf '%s\n' "$stored" | push_store_paths >/dev/null \
+      || log_warn "  could not push $stored to the binary cache"
+  fi
 }
 
 # Prints the store path a Play app has in a bundle: the recursive
@@ -5114,6 +5143,7 @@ cmd_fetch() {
   local -a orig_args=("$@") lockfiles=()
   local config="$DEFAULT_CONFIG" push=""
   local DRY_RUN=""
+  ! push_by_default || push=1
 
   while [[ -n "${1:-}" ]]
   do
@@ -5133,6 +5163,10 @@ cmd_fetch() {
         ;;
       --push)
         push=1
+        shift
+        ;;
+      --no-push)
+        push=""
         shift
         ;;
       -*)
@@ -5165,7 +5199,7 @@ cmd_fetch() {
 
   if [[ -n "$push" && -z "$DRY_RUN" ]] && ! command -v niks3 >/dev/null 2>&1
   then
-    log_warn "--push: niks3 is not on the PATH, nothing will be pushed"
+    log_warn "push: niks3 is not on the PATH, nothing will be pushed"
     push=""
   fi
 
@@ -5431,6 +5465,8 @@ cmd_lock() {
   local -a orig_args=("$@")
   local config="$DEFAULT_CONFIG"
   local output=""
+  local LOCK_PUSH=""
+  ! push_by_default || LOCK_PUSH=1
 
   while [[ -n "${1:-}" ]]
   do
@@ -5448,6 +5484,14 @@ cmd_lock() {
         require_flag_value "$1" "$#" || { usage >&2; return 2; }
         output="$2"
         shift 2
+        ;;
+      --push)
+        LOCK_PUSH=1
+        shift
+        ;;
+      --no-push)
+        LOCK_PUSH=""
+        shift
         ;;
       *)
         log_error "Unknown option: $1"

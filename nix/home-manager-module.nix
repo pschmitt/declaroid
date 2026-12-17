@@ -138,6 +138,8 @@ in
       };
     };
 
+    push.enable = lib.mkEnableOption "pushing what `declaroid fetch` and `declaroid lock` add to the Nix store to the binary cache with niks3 (exported as `DECLAROID_PUSH=1`; `--no-push` opts out, `niks3` must be set up on the machine)";
+
     devices = lib.mkOption {
       type = lib.types.attrsOf (
         lib.types.submoduleWith {
@@ -261,6 +263,7 @@ in
       DECLAROID_GPLAY_EMAIL = cfg.gplay.email;
       DECLAROID_GPLAY_AAS_TOKEN_FILE = cfg.gplay.aasTokenFile;
       DECLAROID_GPLAY_CLI_SESSION = cfg.gplay.sessionFile;
+      DECLAROID_PUSH = if cfg.push.enable then "1" else null;
     };
 
     programs.declaroid.bundle = lib.mkIf (devices != { }) (lib.mkDefault bundle);

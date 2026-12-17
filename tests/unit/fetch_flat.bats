@@ -212,3 +212,55 @@ setup() {
   [ "$status" -eq 0 ]
   [ "$(jq -r '.apps | length' "$BATS_TEST_TMPDIR/d/phone.lock.json")" -eq 0 ]
 }
+
+@test "push_by_default: only DECLAROID_PUSH 1/true/yes/on" {
+  run push_by_default
+  [ "$status" -eq 1 ]
+  DECLAROID_PUSH=0 run push_by_default
+  [ "$status" -eq 1 ]
+  local v
+  for v in 1 true yes on
+  do
+    DECLAROID_PUSH="$v" run push_by_default
+    [ "$status" -eq 0 ]
+  done
+}
+
+@test "fetch: DECLAROID_PUSH=1 pushes without --push" {
+  VALID=1
+  # shellcheck disable=SC2329
+  niks3() { cat > "$BATS_TEST_TMPDIR/pushed"; }
+  DECLAROID_PUSH=1 run cmd_fetch "$LOCK"
+  [ "$status" -eq 0 ]
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/pushed")" -eq 3 ]
+}
+
+@test "fetch: --no-push beats DECLAROID_PUSH=1" {
+  VALID=1
+  # shellcheck disable=SC2329
+  niks3() { cat > "$BATS_TEST_TMPDIR/pushed"; }
+  DECLAROID_PUSH=1 run cmd_fetch --no-push "$LOCK"
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/pushed" ]
+}
+
+@test "fetch: without DECLAROID_PUSH nothing is pushed" {
+  VALID=1
+  # shellcheck disable=SC2329
+  niks3() { cat > "$BATS_TEST_TMPDIR/pushed"; }
+  run cmd_fetch "$LOCK"
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/pushed" ]
+}
+
+@test "lock_cache_apk: pushes a newly stored APK only when LOCK_PUSH is set" {
+  # shellcheck disable=SC2329
+  niks3() { cat >> "$BATS_TEST_TMPDIR/pushed"; }
+  curl_url=https://example.org/a.apk
+  LOCK_PUSH="" run lock_cache_apk com.example.gh "$HEX" "$curl_url"
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/pushed" ]
+  LOCK_PUSH=1 run lock_cache_apk com.example.gh "$HEX" "$curl_url"
+  [ "$status" -eq 0 ]
+  grep -qx /nix/store/fakehash-com.example.gh.apk "$BATS_TEST_TMPDIR/pushed"
+}
