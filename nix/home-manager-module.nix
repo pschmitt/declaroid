@@ -140,6 +140,17 @@ in
 
     push.enable = lib.mkEnableOption "pushing what `declaroid fetch` and `declaroid lock` add to the Nix store to the binary cache with niks3 (exported as `DECLAROID_PUSH=1`; `--no-push` opts out, `niks3` must be set up on the machine)";
 
+    push.pinPrefix = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "declaroid-apk-";
+      description = ''
+        With `push.enable`: also pin every pushed path as
+        `<prefix><name>` (`niks3 pins create`, exported as
+        `DECLAROID_PUSH_PIN_PREFIX`). The cache collects unpinned closures
+        after a few days. `null` does not pin.
+      '';
+    };
+
     devices = lib.mkOption {
       type = lib.types.attrsOf (
         lib.types.submoduleWith {
@@ -264,6 +275,7 @@ in
       DECLAROID_GPLAY_AAS_TOKEN_FILE = cfg.gplay.aasTokenFile;
       DECLAROID_GPLAY_CLI_SESSION = cfg.gplay.sessionFile;
       DECLAROID_PUSH = if cfg.push.enable then "1" else null;
+      DECLAROID_PUSH_PIN_PREFIX = if cfg.push.enable then cfg.push.pinPrefix else null;
     };
 
     programs.declaroid.bundle = lib.mkIf (devices != { }) (lib.mkDefault bundle);

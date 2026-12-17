@@ -292,7 +292,9 @@ ${C_BOLD}Options:${C_RESET}
       ${C_YELLOW}--push${C_RESET}              (fetch, lock) Push every path of the lock (lock: every APK it
                           adds to the store) to the binary cache with \`niks3 push
                           --stdin\` (warns if niks3 is not on the PATH). The default
-                          when \$DECLAROID_PUSH is 1/true/yes/on
+                          when \$DECLAROID_PUSH is 1/true/yes/on; with
+                          \$DECLAROID_PUSH_PIN_PREFIX every path is also pinned
+                          (niks3 pins create PREFIX<name> PATH) against GC
       ${C_YELLOW}--no-push${C_RESET}           (fetch, lock) Do not push, whatever \$DECLAROID_PUSH says
       ${C_YELLOW}--enforce${C_RESET}           (apply only) Also uninstall device apps that aren't in the config
                           (prompts once per device; see -y below)
@@ -4916,15 +4918,33 @@ push_by_default() {
   return 1
 }
 
-# Pushes the store paths on stdin with `niks3 push --stdin`. Warns (and
-# fails) when niks3 is missing.
+# Pushes the store paths on stdin with `niks3 push --stdin`, then pins
+# each one as ${DECLAROID_PUSH_PIN_PREFIX}<store name without the hash> when
+# that is set: the cache collects unpinned closures after a few days, and
+# a pin per APK keeps every locked version (the name carries the version
+# code, so a newer one adds a pin, it does not move the old one). Warns
+# (and fails) when niks3 is missing.
 push_store_paths() {
+  local -a paths=()
+  local path name prefix="${DECLAROID_PUSH_PIN_PREFIX:-}" rc=0
   if ! command -v niks3 >/dev/null 2>&1
   then
     log_warn "niks3 is not on the PATH, nothing is pushed"
     return 1
   fi
-  niks3 push --stdin
+  mapfile -t paths
+  [[ ${#paths[@]} -gt 0 ]] || return 0
+  printf '%s\n' "${paths[@]}" | niks3 push --stdin || return 1
+  [[ -n "$prefix" ]] || return 0
+  for path in "${paths[@]}"
+  do
+    name="$(basename "$path")"
+    niks3 pins create "$prefix${name#*-}" "$path" >/dev/null || {
+      log_warn "could not pin $path"
+      rc=1
+    }
+  done
+  return "$rc"
 }
 
 # Adds the APK of $1 to the Nix store as <pkg>.apk (the path nix/bundle.nix
@@ -5284,7 +5304,7 @@ cmd_fetch() {
   if [[ -n "$push" && ${#paths[@]} -gt 0 ]]
   then
     log_step "Pushing ${#paths[@]} path(s) with niks3"
-    if printf '%s\n' "${paths[@]}" | niks3 push --stdin
+    if printf '%s\n' "${paths[@]}" | push_store_paths
     then
       log_ok "Pushed ${#paths[@]} path(s)"
     else

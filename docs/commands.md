@@ -56,7 +56,7 @@ $ declaroid COMMAND [OPTIONS]
 | `--sort-by KEY` | diff, devices | Sort output case-insensitively. diff: `name` (default) or `pkg`. devices: `serial` (default), `model`, `codename`, or `connection` |
 | `--bulk, --all-devices, --all` | all | Target every matching device instead of erroring out on ambiguity |
 | `--push` | fetch, lock | Push every path of the lock to the binary cache with `niks3 push --stdin` (lock: every APK it adds to the store; warns if `niks3` is not on the PATH) |
-| `--no-push` | fetch, lock | Do not push, even with `DECLAROID_PUSH=1` (`programs.declaroid.push.enable`), which makes `--push` the default |
+| `--no-push` | fetch, lock | Do not push, even with `DECLAROID_PUSH=1` (`programs.declaroid.push.enable`), which makes `--push` the default; `DECLAROID_PUSH_PIN_PREFIX` (`push.pinPrefix`) also pins every pushed path as `PREFIX<name>` with `niks3 pins create`, so the cache's GC keeps it |
 | `-h, --help` | all | Show help |
 
 `apply` fetches only what its install pass needs, and only when it installs

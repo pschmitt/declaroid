@@ -264,3 +264,16 @@ setup() {
   [ "$status" -eq 0 ]
   grep -qx /nix/store/fakehash-com.example.gh.apk "$BATS_TEST_TMPDIR/pushed"
 }
+
+@test "push_store_paths: pins each path as PREFIX<name> only with DECLAROID_PUSH_PIN_PREFIX" {
+  # shellcheck disable=SC2329
+  niks3() { printf 'niks3 %s\n' "$*" >> "$BATS_TEST_TMPDIR/niks3"; cat > /dev/null; }
+  printf '%s\n' /nix/store/aaa-com.x-1 /nix/store/bbb-com.y.apk | push_store_paths
+  [ "$(cat "$BATS_TEST_TMPDIR/niks3")" = "niks3 push --stdin" ]
+  : > "$BATS_TEST_TMPDIR/niks3"
+  printf '%s\n' /nix/store/aaa-com.x-1 /nix/store/bbb-com.y.apk \
+    | DECLAROID_PUSH_PIN_PREFIX=declaroid-apk- push_store_paths
+  grep -qx 'niks3 push --stdin' "$BATS_TEST_TMPDIR/niks3"
+  grep -qx 'niks3 pins create declaroid-apk-com.x-1 /nix/store/aaa-com.x-1' "$BATS_TEST_TMPDIR/niks3"
+  grep -qx 'niks3 pins create declaroid-apk-com.y.apk /nix/store/bbb-com.y.apk' "$BATS_TEST_TMPDIR/niks3"
+}
