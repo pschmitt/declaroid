@@ -58,6 +58,7 @@ _declaroid_commands() {
     'apply:Download (if needed) and install configured apps'
     'uninstall:Uninstall configured apps (no download)'
     'diff:Show installed vs missing apps, no changes made'
+    'show:Show what the config and lock file say about one package'
     'lock:Pin github/url/fdroid/gplay apps to hashes for Nix'
     'modules:Show configured vs installed root modules (APatch/Magisk), no changes made'
     'search:Search Google Play and/or F-Droid'
@@ -111,6 +112,11 @@ _declaroid() {
             '--sort-by[Sort output]:key:(name pkg)' \
             '--json[Emit JSON Lines events instead of a table]' \
             '--full[Also list device apps that are not in the config]'
+          ;;
+        show)
+          _declaroid_common_args \
+            '--json[Emit one app_detail JSON event]' \
+            ':package: '
           ;;
         lock)
           _arguments \

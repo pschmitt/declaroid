@@ -240,6 +240,9 @@ ${C_BOLD}Commands:${C_RESET}
               single local APK file to its hash, in CONFIG.lock.json, for
               Nix (lib.mkBundle); every pinned APK is also added to the
               Nix store (-o FILE elsewhere)
+  ${C_CYAN}show${C_RESET} PKG   Show what the config and the lock file say about one package: its
+              store, repo/URL, hashes, locked version and the file its entry
+              comes from, read-only (--json: one app_detail event)
   ${C_CYAN}fetch${C_RESET} [LOCKFILE...]
               Put every app of lock files (default: the config's lock file)
               into the Nix store, for lib.mkBundle: substituted from a binary
@@ -10069,6 +10072,186 @@ cmd_diff() {
   maybe_run_adb_stop_cmd "$config" "$DRY_RUN"
 }
 
+# show --json: the facts the config and the lock file hold about one package,
+# as one event (a UI's detail dialog, `adbhub declaroid show`):
+#   {"event":"app_detail","package","configured","config","lock","lock_file",
+#    "keep","origin"}
+# configured: whether an apps: entry exists. config: that entry's fields that
+# describe where the app comes from (name, store -- the default applied --,
+# repo, asset, path, url, sha256, profile, abi, fdroid_repo, state), else null.
+# lock: the app's entry in the lock file (store, url, sha256, versionCode,
+# hash, ...) else null; lock_file: its path ("" when there is none). keep:
+# true when a keep: pattern protects the package. origin: the file that
+# supplies the winning apps: entry (the config or one of its imports), null
+# when the package is not configured. Nothing but those fields is read, so no
+# credential can show up.
+show_detail_json() {
+  local config="$1"
+  local source_config="$2"
+  local pkg="$3"
+
+  local entry
+  # shellcheck disable=SC2016
+  entry="$(yq -o=json -I0 '{"store": .store, "profile": .profile, "apps": (.apps // [])}' "$config" | jq -c --arg pkg "$pkg" '
+    . as $c | ([.apps[] | select(.pkg == $pkg)] | last) as $a |
+    if $a == null then null else
+      {name: $a.name, store: ($a.store // $c.store // "gplay"), repo: $a.repo, asset: $a.asset,
+       path: $a.path, url: $a.url, sha256: $a.sha256, profile: ($a.profile // $c.profile),
+       abi: $a.abi, fdroid_repo: $a.fdroid_repo, state: $a.state}
+      | with_entries(select(.value != null))
+    end')" || return 1
+  [[ -n "$entry" ]] || entry=null
+
+  local -a keep_patterns
+  mapfile -t keep_patterns < <(yq -r '(.keep // [])[]' "$config")
+  local keep=false pattern
+  for pattern in "${keep_patterns[@]}"
+  do
+    # shellcheck disable=SC2053 # the pattern is a glob on purpose
+    [[ "$pkg" == $pattern ]] && keep=true
+  done
+
+  local lock_file lock=null
+  lock_file="$(lock_file_for "$source_config")" || lock_file=""
+  if [[ -f "$lock_file" ]]
+  then
+    lock="$(jq -c --arg p "$pkg" '.apps[$p] // null' "$lock_file" 2>/dev/null)" || lock=null
+    [[ -n "$lock" ]] || lock=null
+  else
+    lock_file=""
+  fi
+
+  local origin=""
+  if [[ "$entry" != null ]]
+  then
+    local -A SEEN=()
+    local -a IMPORT_FILES=()
+    local f
+    origin="$source_config"
+    if collect_imports "$source_config" 2>/dev/null
+    then
+      # The last file that lists the package wins (resolve_config's dedup).
+      for f in "${IMPORT_FILES[@]}" "$source_config"
+      do
+        [[ "$(DECLAROID_PKG="$pkg" yq -r '[.apps // [] | .[] | select(.pkg == strenv(DECLAROID_PKG))] | length > 0' "$f" 2>/dev/null)" == true ]] && origin="$f"
+      done
+    fi
+  fi
+
+  jq -cn --arg pkg "$pkg" --argjson config "$entry" --argjson lock "$lock" --arg lock_file "$lock_file" \
+    --argjson keep "$keep" --arg origin "$origin" \
+    '{package: $pkg, configured: ($config != null), config: $config, lock: $lock, lock_file: $lock_file, keep: $keep,
+      origin: (if $origin == "" then null else $origin end)}'
+}
+
+cmd_show() {
+  local -a orig_args=("$@")
+  local config="$DEFAULT_CONFIG"
+  local cli_device=""
+  local pkg=""
+  local JSON_EVENTS=""
+  local DRY_RUN=""
+
+  while [[ -n "${1:-}" ]]
+  do
+    case "$1" in
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -c|--config)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        config="$2"
+        shift 2
+        ;;
+      -d|--device)
+        require_flag_value "$1" "$#" || { usage >&2; return 2; }
+        cli_device="$2"
+        shift 2
+        ;;
+      --json)
+        JSON_EVENTS=1
+        shift
+        ;;
+      -k|--dry-run|--dryrun)
+        DRY_RUN=1
+        shift
+        ;;
+      -*)
+        log_error "Unknown option: $1"
+        usage >&2
+        return 2
+        ;;
+      *)
+        if [[ -n "$pkg" ]]
+        then
+          log_error "show takes one package, got: $pkg and $1"
+          return 2
+        fi
+        pkg="$1"
+        shift
+        ;;
+    esac
+  done
+
+  if [[ ! "$pkg" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$ ]]
+  then
+    log_error "show needs a package id, e.g. declaroid show org.example.app"
+    return 2
+  fi
+
+  check_deps yq jq
+  [[ -n "$cli_device" ]] && check_deps adb
+  [[ -n "$JSON_EVENTS" ]] && json_stream_begin
+
+  local source_config="$config"
+  if ! resolve_or_dispatch_config cmd_show "$config" "${orig_args[@]}"
+  then
+    return 2
+  fi
+  if [[ -n "$RESOLVE_CONFIG_META_HANDLED" ]]
+  then
+    return "$RESOLVE_CONFIG_META_RC"
+  fi
+  config="$RESOLVED_CONFIG_RESULT"
+
+  # With a device, `if:` conditions are evaluated for it, like diff does.
+  local device_config="$config" serial=""
+  if [[ -n "$cli_device" ]]
+  then
+    local devices_raw
+    devices_raw="$(resolve_devices "$cli_device" "$config" "")" || return 2
+    serial="${devices_raw%%$'\n'*}"
+    device_config="$(filter_config_for_device "$config" "$serial")" || return 0
+  fi
+
+  local detail
+  detail="$(show_detail_json "$device_config" "$source_config" "$pkg")" || return 1
+  [[ "$device_config" != "$config" ]] && rm -f "$device_config"
+
+  if [[ -n "$JSON_EVENTS" ]]
+  then
+    emit_event start command show device "$serial"
+    jq -c '{event: "app_detail"} + .' <<< "$detail" >&9
+    emit_event "done" :ok true
+  else
+    jq -r '
+      def row(k; v): if v == null or v == "" then empty else "\(k): \(v)" end;
+      row("package"; .package),
+      (if .configured then row("name"; .config.name), row("store"; .config.store),
+         row("repo"; .config.repo), row("asset"; .config.asset), row("path"; .config.path),
+         row("url"; .config.url), row("sha256"; .config.sha256), row("profile"; .config.profile),
+         row("abi"; (.config.abi | if type == "array" then join(",") else . end)),
+         row("origin"; .origin)
+       else "not in the config" end),
+      (if .keep then "keep: protected by keep:" else empty end),
+      (if .lock != null then
+         ("lock file: " + .lock_file), (.lock | to_entries[] | "  lock.\(.key): \(.value)")
+       else "not in the lock file" end)' <<< "$detail"
+  fi
+  maybe_run_adb_stop_cmd "$config" "$DRY_RUN"
+}
+
 # Read-only, same shape as cmd_diff but for root modules (APatch APModules
 # / Magisk modules -- same on-disk convention, one command covers either)
 # instead of apps: shows each configured module's install/enabled state on
@@ -11825,6 +12008,9 @@ main() {
       ;;
     diff)
       cmd_diff "$@"
+      ;;
+    show)
+      cmd_show "$@"
       ;;
     lock)
       cmd_lock "$@"

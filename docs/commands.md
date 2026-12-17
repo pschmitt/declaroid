@@ -11,6 +11,7 @@ $ declaroid COMMAND [OPTIONS]
 | `apply` | Download (if not already cached) and install configured apps and root modules (shows a plan, prompts to confirm) |
 | `uninstall` | Uninstall configured apps (no download) |
 | `diff` | Show which configured apps are installed vs missing, no changes made (`--full`: also list device apps not in the config) |
+| `show PKG` | Show what the config and the lock file say about one package: store, repo/URL/asset, hashes, the locked version, whether `keep:` protects it and which file (the config or an import) its `apps:` entry comes from. Read-only; `--json` emits one `app_detail` event. With `-d`, `if:` conditions are evaluated for that device |
 | `modules` | Show configured root modules (APatch/Magisk) and `root.grants` grants vs what's on the device, read-only (`--full`: also list device modules/grants not in the config; `apply` actually installs/grants them) |
 | `search QUERY` | Search Google Play and/or F-Droid; no device or config needed |
 | `add QUERY` | Search, then append the picked app to the config (fzf picker if more than one match) |
@@ -153,7 +154,7 @@ default, so `render_table` always passes it `--keep-escape-sequences`
 
 ## JSON output
 
-`apply`, `diff` and `modules` take `--json` for consumers such as a web UI.
+`apply`, `diff`, `modules` and `show` take `--json` for consumers such as a web UI.
 stdout then carries only JSON Lines: one object per line, flushed as soon as
 each fact is known. Log lines become `log` events; output of external tools
 (adb, the store clients) goes to stderr. Every object has an `event` field:
@@ -165,6 +166,7 @@ each fact is known. Log lines become `log` events; output of external tools
 | `module` (modules) | `name`, `id`, `version`, `enabled` (true, false, null), `state` (`installed`, `missing`, `extra`) |
 | `grant` (modules) | `package`, `uid` (or `null`), `state` (`granted`, `missing`, `uninstalled`, `extra`) |
 | `step` (apply) | `phase` (`install`, `uninstall`, `enforce`), `package`, `label`, `source`, `status` (`running`, then `ok` or `error`), `message` |
+| `app_detail` (show) | `package`, `configured`, `config` (the entry's `name`, `store`, `repo`, `asset`, `path`, `url`, `sha256`, `profile`, `abi`, `fdroid_repo`, `state`, or `null`), `lock` (the lock file's entry or `null`), `lock_file` (`""` when none), `keep`, `origin` (file of the winning `apps:` entry, or `null`) |
 | `log` | `level` (`info`, `warn`, `error`), `message` |
 | `summary` | diff: `configured`, `installed`, `missing`, `disabled`, `unwanted`, `removed`, `extra`, `kept`; modules: `installed`, `missing`, `extra`, `grants_granted`, `grants_missing` |
 | `error` | `code`, `message`, plus per code: `no_config_for_device` (a meta config has no leaf whose `device:` matches the device; `device`, `query`, `config`). A fixable condition, not a crash: no `done` follows the failed device |
