@@ -90,3 +90,18 @@ setup() {
   [ -n "$expected" ]
   [ "$expected" = "$actual" ]
 }
+
+@test "cmd_apply: --no-enforce cannot be combined with --enforce or --enforce-only" {
+  run cmd_apply --no-enforce --enforce
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--no-enforce cannot be combined"* ]]
+
+  run cmd_apply --no-enforce --enforce-only com.example.a
+  [ "$status" -eq 2 ]
+}
+
+@test "cmd_apply: --enforce-only rejects a malformed package list" {
+  run cmd_apply --enforce-only 'com.example.a;reboot'
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"Invalid package id"* ]]
+}

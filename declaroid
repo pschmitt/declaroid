@@ -275,6 +275,8 @@ ${C_BOLD}Options:${C_RESET}
                           \`niks3 push --stdin\` (warns if niks3 is not on the PATH)
       ${C_YELLOW}--enforce${C_RESET}           (apply only) Also uninstall device apps that aren't in the config
                           (prompts once per device; see -y below)
+      ${C_YELLOW}--no-enforce${C_RESET}        (apply only) Ignore the config's \`enforce: true\`: remove nothing
+                          that isn't configured, even without --enforce on the command line
       ${C_YELLOW}--enforce-only PKG,...${C_RESET}
                           (apply only) Like --enforce, but for apps only, and only for the
                           listed packages (comma-separated, repeatable), and only if they
@@ -7308,6 +7310,7 @@ cmd_apply() {
   local bulk=""
   local enforce=""
   local enforce_only=""
+  local no_enforce=""
   local GRANT_PERMISSIONS=""
   local do_reboot=""
   local assume_yes=""
@@ -7347,6 +7350,10 @@ cmd_apply() {
         ;;
       --enforce)
         enforce=1
+        shift
+        ;;
+      --no-enforce)
+        no_enforce=1
         shift
         ;;
       --enforce-only)
@@ -7404,6 +7411,12 @@ cmd_apply() {
       ;;
   esac
 
+  if [[ -n "$no_enforce" && ( -n "$enforce" || -n "$enforce_only" ) ]]
+  then
+    log_error "--no-enforce cannot be combined with --enforce or --enforce-only"
+    return 2
+  fi
+
   check_deps adb yq sha256sum
   [[ -n "$JSON_EVENTS" ]] && check_deps jq
   [[ -n "$JSON_EVENTS" ]] && json_stream_begin
@@ -7434,7 +7447,7 @@ cmd_apply() {
   # optional boolean in this file (see AGENTS.md's `.root.enabled // ""`
   # entry for why `//` is avoided here on principle). The CLI flag and the
   # config key OR together -- either one turning it on is enough.
-  if [[ -z "$enforce" && -z "$enforce_only" ]]
+  if [[ -z "$enforce" && -z "$enforce_only" && -z "$no_enforce" ]]
   then
     local config_enforce
     config_enforce="$(yq -r '.enforce == true' "$config")"
