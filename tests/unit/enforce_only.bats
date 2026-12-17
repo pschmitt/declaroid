@@ -105,3 +105,37 @@ setup() {
   [ "$status" -eq 2 ]
   [[ "$output" == *"Invalid package id"* ]]
 }
+
+@test "list_extra_pkgs: keep: names and globs are never extra, and are listed as kept" {
+  run list_extra_pkgs "$(fixture list_extra_pkgs/keep.yaml)" fake-device
+  [ "$status" -eq 0 ]
+  [ "$output" = "com.example.extra3" ]
+
+  run list_extra_pkgs "$(fixture list_extra_pkgs/keep.yaml)" fake-device kept
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "com.example.extra" ]
+  [ "${lines[1]}" = "com.example.extra2" ]
+  [ "${#lines[@]}" -eq 2 ]
+}
+
+@test "enforce_config: a kept package is not removed even when listed in --enforce-only" {
+  run enforce_config "$(fixture list_extra_pkgs/keep.yaml)" fake-device "" 1
+  [ "$status" -eq 0 ]
+  [ "$(cat "$UNINSTALLED")" = "com.example.extra3" ]
+
+  : > "$UNINSTALLED"
+  run enforce_config "$(fixture list_extra_pkgs/keep.yaml)" fake-device "" 1 "com.example.extra,com.example.extra3"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$UNINSTALLED")" = "com.example.extra3" ]
+}
+
+@test "diff_rows --full: kept apps are quiet kept rows, not extra" {
+  # shellcheck disable=SC2034 # read by diff_rows via dynamic scope
+  DEVICE_SERIAL=fake-device
+  # shellcheck disable=SC2329
+  app_rows() { :; }
+  run diff_rows "$(fixture list_extra_pkgs/keep.yaml)" 1 1
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | awk -F'\t' '$4=="extra"{print $2}')" = "com.example.extra3" ]
+  [ "$(printf '%s\n' "$output" | awk -F'\t' '$4=="kept"{print $2}' | sort | paste -sd,)" = "com.example.extra,com.example.extra2" ]
+}

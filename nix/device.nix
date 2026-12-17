@@ -129,6 +129,7 @@ let
 
   # Left out of the YAML when empty.
   emptyDroppable = [
+    "keep"
     "apps"
     "modules"
     "settings"
@@ -152,6 +153,20 @@ in
       per-ABI builds when `declaroid lock` runs without the device, and the
       architecture of Google Play downloads.
     '';
+
+    keep = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [
+        "de.example.bank"
+        "dev.me.*.debug"
+      ];
+      description = ''
+        Package ids (or globs) of apps that stay on the device but are not
+        managed by this config: `--enforce` and `diff --full` never treat
+        them as extra.
+      '';
+    };
 
     apps = mkOption {
       type = listOrAttrsOf "pkg" (types.submodule appModule);

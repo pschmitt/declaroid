@@ -1,0 +1,5 @@
+imports:
+  - keep_import.yaml
+keep:
+  - com.example.own
+apps: []

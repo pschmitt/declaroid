@@ -393,6 +393,21 @@ either one is enough. Only affects `gplay`/`github`/`url`/`local` installs
 underneath); a no-op for `fdroid`/`izzyondroid`, since `fdroidcl install`
 has no equivalent flag at all.
 
+## `keep:` -- apps that stay but are not managed
+
+```yaml
+keep:
+  - de.example.bank        # a package id
+  - dev.me.*.debug         # or a glob
+```
+
+A device often carries an app on purpose that the config should not manage
+(no install, no update): list it under `keep:`. It is never "extra", so
+`apply --enforce`, `--enforce-only` and `diff --full` leave it alone, and
+`diff --full` shows it as a quiet `kept` row. An app that is also in `apps:`
+is managed as usual. `keep:` lists of `imports:` and the config itself are
+merged.
+
 ## Per-app `state:` -- not desired, or disabled
 
 Each app entry can have a `state:` block:

@@ -159,3 +159,13 @@ setup() {
   run yq -r '.abi' "$output"
   [ "$output" = "x86_64" ]
 }
+
+@test "resolve_config: keep: lists of the imports and the config are merged" {
+  run resolve_config "$(fixture resolve_config/keep_device.yaml)"
+  [ "$status" -eq 0 ]
+
+  run yq -r '.keep[]' "$output"
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "com.example.from_import" ]
+  [ "${lines[1]}" = "com.example.own" ]
+}

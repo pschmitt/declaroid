@@ -5646,7 +5646,7 @@ resolve_config() {
   # same convention as add_app_to_config's DECLAROID_NAME/DECLAROID_PKG)
   # rather than trying to inline a large array as a literal expression.
   local key merged_file
-  for key in apps modules profiles obtainium
+  for key in apps modules profiles obtainium keep
   do
     merged_file="$(mktemp --suffix=.yaml)"
     yq eval-all "[(.$key // [])[]]" "${IMPORT_FILES[@]}" "$config" > "$merged_file"
@@ -9485,9 +9485,18 @@ cmd_devices() {
 # uninstall them). Deliberately a single `pm list packages -3` call with no
 # --user -- unlike generate-config, this isn't trying to be precise about
 # which profile an app lives in, just "is this pkg configured at all".
+#
+# `keep:` (package ids or globs) names apps that are on the device on purpose
+# but not managed by the config: never extra, so `--enforce` and `diff --full`
+# leave them alone. A third argument "kept" prints those instead (the apps
+# `keep:` is currently protecting), for `diff --full`'s quiet "kept" rows.
 list_extra_pkgs() {
   local config="$1"
   local device="$2"
+  local mode="${3:-extra}"
+
+  local -a keep_patterns
+  mapfile -t keep_patterns < <(yq -r '(.keep // [])[]' "$config")
 
   # obtainium: entries declare a pkg Obtainium should track, not one
   # declaroid itself installs/manages -- but the whole point of tracking it
@@ -9519,8 +9528,20 @@ list_extra_pkgs() {
     is_system_plumbing_pkg "$pkg" && continue
     [[ -n "${configured[$pkg]:-}" ]] && continue
 
-    printf '%s\n' "$pkg"
+    local is_kept="" pattern
+    for pattern in "${keep_patterns[@]}"
+    do
+      # shellcheck disable=SC2053 # a glob on purpose
+      [[ -n "$pattern" && "$pkg" == $pattern ]] && { is_kept=1; break; }
+    done
+    if [[ "$mode" == kept ]]
+    then
+      [[ -n "$is_kept" ]] && printf '%s\n' "$pkg"
+    else
+      [[ -z "$is_kept" ]] && printf '%s\n' "$pkg"
+    fi
   done
+  return 0
 }
 
 # Same idea as list_extra_pkgs, but for root modules: every module
@@ -9609,6 +9630,15 @@ diff_rows() {
       do
         printf '%s\t%s\t%s\textra\n' "$extra_pkg" "$extra_pkg" "?"
       done
+
+      # Apps `keep:` protects: shown quietly, never touched.
+      local -a kept_pkgs
+      mapfile -t kept_pkgs < <(list_extra_pkgs "$device_config" "$DEVICE_SERIAL" kept)
+      local kept_pkg
+      for kept_pkg in "${kept_pkgs[@]}"
+      do
+        printf '%s\t%s\t%s\tkept\n' "$kept_pkg" "$kept_pkg" "?"
+      done
     fi
   } | if [[ -n "${JSON_EVENTS:-}" ]]
   then
@@ -9622,14 +9652,15 @@ diff_rows() {
 # non-empty or not), as the rows arrive:
 #   {"event":"app","package","label","source","status","action","installed",
 #    "current","wanted"}
-# status is installed/missing/disabled/unwanted/removed/extra; action is what
+# status is installed/missing/disabled/unwanted/removed/extra/kept; action is what
 # apply would do: install (missing), remove (unwanted), keep (installed,
 # disabled, removed) or extra (on the device, not in the config; --enforce
 # would remove it). current is the device's versionCode (one `pm list
 # packages --show-versioncode`), null when absent; wanted is always null (the
 # store's latest version isn't resolved by a read-only diff). Ends with
 # {"event":"summary","configured","installed","missing","disabled",
-# "unwanted","removed","extra"}.
+# "unwanted","removed","extra","kept"}. kept: on the device, protected by the
+# config's keep: list, never removed (action "kept").
 diff_rows_to_events() {
   local device="$1"
   local full="$2"
@@ -9651,11 +9682,12 @@ diff_rows_to_events() {
       missing) action=install ;;
       unwanted) action=remove ;;
       extra) action=extra ;;
+      kept) action=kept ;;
       *) action=keep ;;
     esac
     installed=""
     case "$status" in
-      installed|disabled|unwanted|extra) installed=1 ;;
+      installed|disabled|unwanted|extra|kept) installed=1 ;;
     esac
     counts[$status]=$(( ${counts[$status]:-0} + 1 ))
     emit_event app package "$pkg" label "$name" source "$store" status "$status" action "$action" \
@@ -9665,7 +9697,7 @@ diff_rows_to_events() {
   emit_event summary \
     :configured "$(( ${counts[installed]:-0} + ${counts[missing]:-0} + ${counts[disabled]:-0} + ${counts[unwanted]:-0} + ${counts[removed]:-0} ))" \
     :installed "${counts[installed]:-0}" :missing "${counts[missing]:-0}" :disabled "${counts[disabled]:-0}" \
-    :unwanted "${counts[unwanted]:-0}" :removed "${counts[removed]:-0}" :extra "${counts[extra]:-0}"
+    :unwanted "${counts[unwanted]:-0}" :removed "${counts[removed]:-0}" :extra "${counts[extra]:-0}" :kept "${counts[kept]:-0}"
 }
 
 cmd_diff() {
