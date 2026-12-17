@@ -64,6 +64,16 @@ adb() {
   [ "${lines[3]}" = "error:bad" ]
 }
 
+@test "log_ok/log_skip: carry the terminal tag, other levels none" {
+  { log_step "a"; log_ok "b"; log_skip "c"; log_warn "d"; } 9>"$OUT" 2>/dev/null
+
+  run jq -r '.tag // "-"' "$OUT"
+  [ "${lines[0]}" = "-" ]
+  [ "${lines[1]}" = "OK" ]
+  [ "${lines[2]}" = "SKP" ]
+  [ "${lines[3]}" = "-" ]
+}
+
 @test "emit_event: ':KEY' takes raw JSON, plain KEY a string" {
   emit_event step :n 3 status ok 9>"$OUT"
   [ "$(cat "$OUT")" = '{"event":"step","n":3,"status":"ok"}' ]

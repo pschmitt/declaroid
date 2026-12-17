@@ -122,7 +122,8 @@ fi
 # only events, and stray output of external tools lands on stderr. Using an
 # fd (not plain stdout) also makes events safe inside functions whose stdout
 # is captured with $(...). While JSON_EVENTS is set every log_* line becomes
-# {"event":"log","level":"info|warn|error","message":...}.
+# {"event":"log","level":"info|warn|error","message":...}; log_ok and
+# log_skip add "tag":"OK"/"SKP" so a viewer can show the terminal's tag.
 # Usage: emit_event EVENT [KEY VALUE]...  KEY is a string value; ":KEY" takes
 # VALUE as raw JSON (true, 12, null, ...).
 json_stream_begin() {
@@ -160,12 +161,12 @@ log_step() {
 }
 
 log_skip() {
-  [[ -n "${JSON_EVENTS:-}" ]] && { emit_event log level info message "$1"; return 0; }
+  [[ -n "${JSON_EVENTS:-}" ]] && { emit_event log level info tag SKP message "$1"; return 0; }
   printf '%s%sSKP%s %s\n' "$C_BOLD" "$C_YELLOW" "$C_RESET" "$1" >&2
 }
 
 log_ok() {
-  [[ -n "${JSON_EVENTS:-}" ]] && { emit_event log level info message "$1"; return 0; }
+  [[ -n "${JSON_EVENTS:-}" ]] && { emit_event log level info tag OK message "$1"; return 0; }
   printf '%s%sOK%s %s\n' "$C_BOLD" "$C_GREEN" "$C_RESET" "$1" >&2
 }
 
