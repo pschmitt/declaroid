@@ -179,6 +179,21 @@ log_error() {
   printf '%s%sERR%s %s\n' "$C_BOLD" "$C_RED" "$C_RESET" "$1" >&2
 }
 
+# "No leaf of the meta config targets this device." In --json mode a
+# distinct {"event":"error","code":"no_config_for_device",...} event (a
+# caller can tell this calm, fixable case from a real failure without
+# matching text), otherwise the usual error line.
+report_no_config_for_device() {
+  local config="$1" query="$2" searchable="$3" serial="$4"
+  local message="no config in $config targets device '$query' ($searchable)"
+  if [[ -n "${JSON_EVENTS:-}" ]]
+  then
+    emit_event error code no_config_for_device message "$message" device "$serial" query "$query" config "$config"
+  else
+    log_error "$message"
+  fi
+}
+
 # Every value-taking CLI flag (-c/--config, -d/--device, --store, -l/
 # --limit, -o/--output, -j/--jobs, --root-framework, --sort-by, ...)
 # across every subcommand's option loop reads its value as a bare "$2"
@@ -6119,7 +6134,7 @@ run_meta_config() {
       done
       if [[ -z "$ran" ]]
       then
-        log_error "no config in $config targets device '$query' ($searchable)"
+        report_no_config_for_device "$config" "$query" "$searchable" "$serial"
         overall_rc=1
       fi
     done

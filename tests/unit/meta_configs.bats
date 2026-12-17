@@ -199,6 +199,32 @@ fake_cmd_log_all() {
   [ ! -s "$FAKE_CMD_LOG" ]
 }
 
+@test "run_meta_config: --json reports no matching config as a distinct error event" {
+  adb() {
+    if [[ "$1" == devices ]]
+    then
+      printf 'List of devices attached\n'
+      printf 'SER9 device usb:1-1 product:p model:M device:other transport_id:1\n'
+    fi
+  }
+  FAKE_CMD_LOG="$BATS_TEST_TMPDIR/fake_cmd.log"
+  : > "$FAKE_CMD_LOG"
+  export FAKE_CMD_LOG
+
+  # emit_event writes to fd 9; JSON_EVENTS is what a --json run sets.
+  # shellcheck disable=SC2034 # read by emit_event
+  JSON_EVENTS=1
+  exec 9> "$BATS_TEST_TMPDIR/events.jsonl"
+  run run_meta_config fake_cmd_log_all "$(fixture meta_configs/meta.yaml)" -d SER9
+  exec 9>&-
+  [ "$status" -eq 1 ]
+  [ "$(jq -r '.event' "$BATS_TEST_TMPDIR/events.jsonl")" = error ]
+  [ "$(jq -r '.code' "$BATS_TEST_TMPDIR/events.jsonl")" = no_config_for_device ]
+  [ "$(jq -r '.device' "$BATS_TEST_TMPDIR/events.jsonl")" = SER9 ]
+  [[ "$(jq -r '.message' "$BATS_TEST_TMPDIR/events.jsonl")" == *"targets device 'SER9'"* ]]
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/events.jsonl")" -eq 1 ]
+}
+
 @test "run_meta_config: without an explicit device every leaf runs unpinned" {
   FAKE_CMD_LOG="$BATS_TEST_TMPDIR/fake_cmd.log"
   : > "$FAKE_CMD_LOG"
